@@ -18,6 +18,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 require_once __DIR__ . '/includes/class-album-name-parser.php';
 require_once __DIR__ . '/includes/class-album-importer.php';
+require_once __DIR__ . '/includes/class-album-renamer.php';
 
 /**
  * Class W2P_AlbumImporterModule
@@ -153,6 +154,14 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 		add_action( 'wp_ajax_w2p_album_create', array( $this, 'ajax_create_album' ) );
 		add_action( 'wp_ajax_w2p_album_import_batch', array( $this, 'ajax_import_batch' ) );
 		add_action( 'wp_ajax_w2p_album_discard', array( $this, 'ajax_discard_album' ) );
+
+		// 批量重命名 / 图数量重算（tab-rename）。
+		add_action( 'wp_ajax_w2p_album_rename_list', array( $this, 'ajax_rename_list' ) );
+		add_action( 'wp_ajax_w2p_album_rename_preview', array( $this, 'ajax_rename_preview' ) );
+		add_action( 'wp_ajax_w2p_album_rename_recalc', array( $this, 'ajax_rename_recalc' ) );
+		add_action( 'wp_ajax_w2p_album_rename_apply', array( $this, 'ajax_rename_apply' ) );
+		add_action( 'wp_ajax_w2p_album_rename_rollback', array( $this, 'ajax_rename_rollback' ) );
+
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_admin_scripts' ) );
 	}
 
@@ -338,6 +347,153 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 	}
 
 	/**
+	 * AJAX: 按工作室取一批图集（keyset 分页）。
+	 *
+	 * 一次只回一页。站上单个工作室最多 1645 篇（GRAPHIS GALS），
+	 * 一次性全量返回会让 JSON 与 DOM 一起爆 —— 这是 novel-manager 章节列表的现成教训。
+	 */
+	public function ajax_rename_list() {
+		$this->guard_rename_request();
+
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- nonce 由 guard_rename_request() 校验（phpcs 看不穿跨方法调用）。
+		$studio = isset( $_POST['studio'] ) ? absint( $_POST['studio'] ) : 0;
+		$cursor = isset( $_POST['cursor'] ) ? absint( $_POST['cursor'] ) : 0;
+		$limit  = isset( $_POST['limit'] ) ? absint( $_POST['limit'] ) : W2P_Album_Renamer::MAX_PAGE;
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
+
+		wp_send_json_success( W2P_Album_Renamer::get_page( $studio, $cursor, $limit ) );
+	}
+
+	/**
+	 * AJAX: 预览新标题（只算不写）。
+	 *
+	 * 模板模式与单变量模式共用一个动作，用 `tpl` / `patch` 区分。
+	 * 服务端算完直接返回对照数据，前端填进 New Title 列。
+	 */
+	public function ajax_rename_preview() {
+		$this->guard_rename_request();
+
+		$ids = $this->read_id_list();
+
+		if ( empty( $ids ) ) {
+			wp_send_json_error( __( 'Nothing selected.', 'wp-genius' ) );
+		}
+
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- nonce 由 guard_rename_request 校验。
+		$tpl   = isset( $_POST['tpl'] ) ? sanitize_text_field( wp_unslash( $_POST['tpl'] ) ) : '';
+		$patch = isset( $_POST['patch'] ) ? sanitize_text_field( wp_unslash( $_POST['patch'] ) ) : '';
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
+
+		wp_send_json_success( W2P_Album_Renamer::preview( $ids, $tpl, $patch ) );
+	}
+
+	/**
+	 * AJAX: 重算并回写所选文章的图数量。
+	 */
+	public function ajax_rename_recalc() {
+		$this->guard_rename_request();
+
+		$ids = $this->read_id_list();
+
+		wp_send_json_success( W2P_Album_Renamer::recalc_counts( $ids ) );
+	}
+
+	/**
+	 * AJAX: 批量写入新标题（前端分批调用）。
+	 *
+	 * ⚠️ 备份在这里落库，不在渲染预览时。理由：渲染预览时标题还没确定，
+	 * 存了也没用；而落库前存一次，才能保证「这次改的」和「能回的」严格对应。
+	 */
+	public function ajax_rename_apply() {
+		$this->guard_rename_request();
+
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- nonce 由 guard_rename_request 校验。
+		$items = array();
+		if ( isset( $_POST['items'] ) ) {
+			$decoded = json_decode( wp_unslash( $_POST['items'] ), true );
+			if ( is_array( $decoded ) ) {
+				foreach ( $decoded as $row ) {
+					if ( ! is_array( $row ) ) {
+						continue;
+					}
+					$items[] = array(
+						'id'    => isset( $row['id'] ) ? absint( $row['id'] ) : 0,
+						'title' => isset( $row['title'] ) ? sanitize_text_field( wp_unslash( $row['title'] ) ) : '',
+					);
+				}
+			}
+		}
+		$skip_backup = ! empty( $_POST['skip_backup'] );
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
+
+		if ( empty( $items ) ) {
+			wp_send_json_error( __( 'Nothing to apply.', 'wp-genius' ) );
+		}
+
+		$backup = array( 'saved' => 0 );
+		if ( ! $skip_backup ) {
+			$backup = W2P_Album_Renamer::save_backup( $items );
+		}
+
+		$result = W2P_Album_Renamer::apply_titles( $items );
+
+		$result['backup'] = $backup;
+		wp_send_json_success( $result );
+	}
+
+	/**
+	 * AJAX: 回滚到最近一次重命名前的标题快照。
+	 */
+	public function ajax_rename_rollback() {
+		$this->guard_rename_request();
+
+		$result = W2P_Album_Renamer::rollback();
+
+		if ( is_wp_error( $result ) ) {
+			wp_send_json_error( $result->get_error_message() );
+		}
+
+		wp_send_json_success( $result );
+	}
+
+	/**
+	 * 重命名相关的公共前置校验：nonce + 权限。
+	 *
+	 * 四个 AJAX 动作共用，与导入侧现有的写法保持一致。
+	 */
+	private function guard_rename_request() {
+		check_ajax_referer( 'w2p_album_importer_nonce', 'nonce' );
+
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( __( 'Permission denied.', 'wp-genius' ) );
+		}
+	}
+
+	/**
+	 * 读取前端传来的文章 ID 列表（JSON 数组）。
+	 *
+	 * 逐个 absint，不接受调用方传来的其它字段 —— 批量接口最怕的就是「顺手多写一个字段」。
+	 *
+	 * @return array
+	 */
+	private function read_id_list() {
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- nonce 由调用方校验。
+		if ( empty( $_POST['ids'] ) ) {
+			return array();
+		}
+
+		$decoded = json_decode( wp_unslash( $_POST['ids'] ), true );
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
+
+		if ( ! is_array( $decoded ) ) {
+			return array();
+		}
+
+		// 单批最多 500 条：一次请求改太多篇，FPM 子进程会长时间占着不放。
+		return array_slice( array_values( array_filter( array_map( 'absint', $decoded ) ) ), 0, 500 );
+	}
+
+	/**
 	 * 读取并校验前端提交的候选数据。
 	 *
 	 * @return array|WP_Error
@@ -417,6 +573,64 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 			array( 'jquery', 'w2p-admin-ui' ),
 			file_exists( $js_file ) ? filemtime( $js_file ) : W2P_VERSION,
 			true
+		);
+
+		// 重命名工作台：独立脚本，只在 tab-rename 里被用到的 DOM 存在时才初始化。
+		$rename_js = plugin_dir_path( __FILE__ ) . 'assets/js/album-renamer.js';
+		wp_enqueue_script(
+			'w2p-album-renamer-js',
+			$module_url . 'assets/js/album-renamer.js',
+			array( 'jquery', 'w2p-admin-ui' ),
+			file_exists( $rename_js ) ? filemtime( $rename_js ) : W2P_VERSION,
+			true
+		);
+
+		wp_localize_script(
+			'w2p-album-renamer-js',
+			'w2pAlbumRenameParams',
+			array(
+				'ajaxUrl'    => admin_url( 'admin-ajax.php' ),
+				'nonce'      => wp_create_nonce( 'w2p_album_importer_nonce' ),
+				'variables'  => array_keys( W2P_Album_Renamer::variable_map() ),
+				'applyBatch' => W2P_Album_Renamer::APPLY_BATCH,
+				'hasBackup'  => W2P_Album_Renamer::has_backup(),
+				'studios'    => W2P_Album_Renamer::list_studios(),
+				'i18n'       => array(
+					'loading'         => __( 'Loading albums...', 'wp-genius' ),
+					'loadFailed'      => __( 'Failed to load albums.', 'wp-genius' ),
+					'noAlbums'        => __( 'No albums for this studio.', 'wp-genius' ),
+					'pickStudio'      => __( 'Pick a studio to load its albums.', 'wp-genius' ),
+					'nothingSelected' => __( 'Please select at least one album.', 'wp-genius' ),
+					/* translators: 1: albums already loaded, 2: total albums */
+					'loadedCount'     => __( 'Loaded %1$s / %2$s albums.', 'wp-genius' ),
+					'tplRequired'     => __( 'Enter a title template first.', 'wp-genius' ),
+					/* translators: %s: number of albums that would change */
+					'previewReady'    => __( '%s albums would be renamed. Review the New Title column, then click Apply.', 'wp-genius' ),
+					'previewClean'    => __( 'Every selected album already has the target title. Nothing to do.', 'wp-genius' ),
+					/* translators: %s: number of albums to be renamed */
+					'confirmApply'    => __( 'These titles will be replaced on %s albums. The previous titles are saved and can be restored with Undo. Proceed?', 'wp-genius' ),
+					/* translators: 1: albums renamed, 2: albums sent */
+					'applying'        => __( 'Applying: %1$s / %2$s', 'wp-genius' ),
+					'applied'         => __( 'Titles updated.', 'wp-genius' ),
+					/* translators: 1: albums changed, 2: albums checked */
+					'applyDone'       => __( 'Done. %1$s of %2$s albums renamed.', 'wp-genius' ),
+					'applyFailed'     => __( 'Failed to update titles.', 'wp-genius' ),
+					'confirmUndo'     => __( 'Restore the titles saved before the last bulk rename?', 'wp-genius' ),
+					/* translators: %s: number of albums restored */
+					'undone'          => __( 'Restored %s album titles.', 'wp-genius' ),
+					'undoFailed'      => __( 'Nothing to restore.', 'wp-genius' ),
+					/* translators: 1: albums updated, 2: albums checked */
+					'recalcDone'      => __( 'Image counts recalculated: %1$s of %2$s changed.', 'wp-genius' ),
+					'recalcFailed'    => __( 'Failed to recalculate image counts.', 'wp-genius' ),
+					'patchPick'       => __( 'Pick which part of the title to normalize.', 'wp-genius' ),
+					/* translators: %s: number of albums patched */
+					'patchDone'       => __( '%s titles patched. Some titles may have had no recognizable part — check the preview.', 'wp-genius' ),
+					/* translators: %s: number of albums that could not be patched */
+					'patchMissed'     => __( '%s titles had no recognizable part and were left unchanged.', 'wp-genius' ),
+					'tplPreview'      => __( 'Preview', 'wp-genius' ),
+					'tplInsert'       => __( 'Click a variable to insert it into the template.', 'wp-genius' ),
+				),
+			)
 		);
 
 		wp_localize_script(

@@ -472,3 +472,181 @@
 	border-color: #dba617;
 	background: #fef8e7;
 }
+
+/* ==========================================================================
+   批量重命名工作台（#w2p-album-renamer）
+   ========================================================================== */
+
+#w2p-album-renamer .w2p-album-rename-hint {
+	margin: 6px 0 0;
+	color: #646970;
+	font-size: 12px;
+	line-height: 1.6;
+}
+
+#w2p-album-renamer .w2p-album-rename-intro .w2p-album-rename-hint {
+	margin-top: 4px;
+}
+
+#w2p-album-renamer .w2p-album-rename-controls {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 16px;
+	align-items: flex-start;
+	margin: 16px 0 12px;
+	padding: 14px;
+	background: #fff;
+	border: 1px solid #dcdcde;
+	border-radius: 4px;
+}
+
+#w2p-album-renamer .w2p-album-rename-field {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	min-width: 260px;
+}
+
+#w2p-album-renamer .w2p-album-rename-field--grow {
+	flex: 1 1 420px;
+	min-width: 320px;
+}
+
+#w2p-album-renamer .w2p-album-rename-field label {
+	font-weight: 600;
+	font-size: 13px;
+}
+
+#w2p-album-renamer .w2p-album-rename-studio,
+#w2p-album-renamer .w2p-album-rename-tpl,
+#w2p-album-renamer .w2p-album-rename-patchkey {
+	width: 100%;
+	max-width: none;
+	font-family: inherit;
+}
+
+#w2p-album-renamer .w2p-album-rename-tplhint {
+	margin: 0;
+	color: #646970;
+	font-size: 12px;
+}
+
+#w2p-album-renamer .w2p-album-rename-vars {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin-bottom: 14px;
+}
+
+#w2p-album-renamer .w2p-album-rename-var {
+	padding: 5px 12px;
+	background: #f0f6fc;
+	border: 1px solid #c3d9ec;
+	border-radius: 3px;
+	color: #1d4b70;
+	font-family: Consolas, Monaco, monospace;
+	font-size: 12px;
+	cursor: pointer;
+}
+
+#w2p-album-renamer .w2p-album-rename-var:hover,
+#w2p-album-renamer .w2p-album-rename-var:focus {
+	background: #e1eefb;
+	border-color: #2271b1;
+}
+
+#w2p-album-renamer .w2p-album-rename-patch {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px;
+	padding: 12px 14px;
+	margin-bottom: 14px;
+	background: #fcf9e8;
+	border: 1px solid #dcdcde;
+	border-left: 4px solid #dba617;
+	border-radius: 4px;
+}
+
+#w2p-album-renamer .w2p-album-rename-patch label {
+	font-weight: 600;
+	font-size: 13px;
+}
+
+#w2p-album-renamer .w2p-album-rename-patchkey {
+	width: auto;
+	min-width: 220px;
+}
+
+#w2p-album-renamer .w2p-album-rename-patch .w2p-album-rename-hint {
+	flex: 1 1 100%;
+}
+
+#w2p-album-renamer .w2p-album-rename-toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	margin-bottom: 12px;
+}
+
+#w2p-album-renamer .w2p-album-toolbar-spacer {
+	flex: 1 1 auto;
+}
+
+#w2p-album-renamer .w2p-album-col-studio {
+	width: 150px;
+}
+
+#w2p-album-renamer .w2p-album-col-models {
+	width: 170px;
+}
+
+/* Current / New Title 两列都很长，给足宽度并允许换行；
+   不换行的话一行标题能横跨整个屏幕，右边的列全被推走。 */
+#w2p-album-renamer .w2p-album-rename-col-title {
+	width: 30%;
+	min-width: 260px;
+}
+
+#w2p-album-renamer .w2p-album-rename-col-new {
+	width: 30%;
+	min-width: 260px;
+}
+
+#w2p-album-renamer .w2p-album-cell-id,
+#w2p-album-renamer .w2p-album-cell-date,
+#w2p-album-renamer .w2p-album-cell-number {
+	color: #646970;
+	font-size: 12px;
+	white-space: nowrap;
+}
+
+#w2p-album-renamer .w2p-album-cell-title,
+#w2p-album-renamer .w2p-album-cell-studio,
+#w2p-album-renamer .w2p-album-cell-models {
+	font-size: 12px;
+	line-height: 1.5;
+	word-break: break-word;
+}
+
+/* New Title 列：改动前留白，改动后用绿色标出，一眼能看出「哪些行会被改」 */
+#w2p-album-renamer .w2p-album-cell-newtitle {
+	font-size: 12px;
+	line-height: 1.5;
+	word-break: break-word;
+	color: #1d2327;
+}
+
+#w2p-album-renamer .w2p-album-cell-newtitle:not(:empty) {
+	padding-left: 8px;
+	border-left: 3px solid #00a32a;
+	background: #f0f9f1;
+}
+
+/* album-count 与正文实际图片数对不上——这正是「重算图数量」要修的那批 */
+#w2p-album-renamer .w2p-album-rename-count-drift {
+	color: #b32d2e;
+	font-weight: 600;
+	text-decoration: underline dotted;
+}
