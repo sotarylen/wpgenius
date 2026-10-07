@@ -40,6 +40,15 @@ class W2P_Album_Fetcher {
 	const TIMEOUT = 60;
 
 	/**
+	 * 浏览器代抓回传 JSON 的体积上限（字节）。
+	 *
+	 * 一套图的实际响应含每篇完整正文，20 篇大约几百 KB；8MB 留了十几倍余量。
+	 * 上限存在的理由是内存：php_wp 的 FPM 只有 6 个子进程、容器 1GiB，
+	 * 一个无上限的 json_decode() 就能把池子打满，表现为全站后台都 502。
+	 */
+	const MAX_RAW_BYTES = 8388608;
+
+	/**
 	 * 取模块设置里的某一项。
 	 *
 	 * @param string $key     设置键。
@@ -118,7 +127,7 @@ class W2P_Album_Fetcher {
 		$prefix = trim( (string) $prefix );
 
 		if ( '' === $number ) {
-			return new WP_Error( 'w2p_no_number', __( '套图编号为空。', 'wp-genius' ) );
+			return new WP_Error( 'w2p_no_number', __( 'Album number is empty.', 'wp-genius' ) );
 		}
 
 		$payload = array(
@@ -146,7 +155,7 @@ class W2P_Album_Fetcher {
 				'w2p_fetch_unreachable',
 				sprintf(
 					/* translators: %s: underlying HTTP error message */
-					__( '连不上 n8n：%s', 'wp-genius' ),
+					__( 'Could not reach n8n: %s', 'wp-genius' ),
 					$response->get_error_message()
 				)
 			);
@@ -161,7 +170,7 @@ class W2P_Album_Fetcher {
 				'w2p_fetch_badjson',
 				sprintf(
 					/* translators: 1: HTTP status code, 2: beginning of the response body */
-					__( 'n8n 返回了非 JSON 响应（HTTP %1$d）：%2$s', 'wp-genius' ),
+					__( 'n8n returned a non-JSON response (HTTP %1$d): %2$s', 'wp-genius' ),
 					$code,
 					mb_substr( $raw, 0, 200 )
 				)

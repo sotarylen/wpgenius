@@ -74,15 +74,15 @@ return array(
 					'fields' => array(
 						array(
 							'type'    => 'subheading',
-							'content' => __( '套图补齐（xiuren.biz）', 'wp-genius' ),
+							'content' => __( 'Fetch Missing Images (xiuren.biz)', 'wp-genius' ),
 						),
 						array(
 							'type'    => 'content',
 							'content' => '<p class="w2p-help">'
-								. esc_html__( '在 albums 编辑页点「从 xiuren.biz 抓取图片」，由 PHP 转发到下面的 n8n webhook；n8n 按编号取回图片地址后，前端把 <img> 追加到正文末尾并回填「数量」「发行」字段。', 'wp-genius' )
+								. esc_html__( 'Use the "Fetch images from xiuren.biz" button on the albums edit screen. PHP forwards the request to the n8n webhook below; n8n resolves the image URLs by number, then the frontend appends them to the content and fills in the fields.', 'wp-genius' )
 								. '</p>'
 								. '<p class="w2p-help">'
-								. esc_html__( '用容器名而不是 localhost：php 容器与 n8n 同属 lnmp_default 网络，容器名可直接解析；浏览器则因为 HTTPS 页面不能发 HTTP 请求，只能走这一层同源代理。', 'wp-genius' )
+								. esc_html__( 'The container name is used rather than localhost because the php and n8n containers share the lnmp_default network and resolve each other by name. A browser cannot call this directly — an HTTPS page may not issue plain HTTP requests — so this same-origin proxy is the only path.', 'wp-genius' )
 								. '</p>',
 						),
 						array(
@@ -90,14 +90,14 @@ return array(
 							'type'    => 'text',
 							'title'   => __( 'n8n Webhook URL', 'wp-genius' ),
 							'default' => 'http://n8n:5678/webhook/xiuren-album',
-							'desc'    => __( '对应 n8n 里的「xiuren album fetch (webhook)」工作流；该工作流必须是激活状态，生产地址才是 /webhook/ 而不是 /webhook-test/。', 'wp-genius' ),
+							'desc'    => __( 'Maps to the "xiuren album fetch (webhook)" workflow in n8n. That workflow must be active — only then is the production path /webhook/ instead of /webhook-test/.', 'wp-genius' ),
 						),
 						array(
 							'id'      => 'album_fetch_prefix',
 							'type'    => 'text',
-							'title'   => __( '编号前缀', 'wp-genius' ),
+							'title'   => __( 'Number Prefix', 'wp-genius' ),
 							'default' => 'XiuRen Vol.',
-							'desc'    => __( '抓取时拼成「前缀 + 编号」去源站搜索。其他系列可改，例如 XiuRen Extra FW 或 AIG No.；编辑页上也能临时改。', 'wp-genius' ),
+							'desc'    => __( 'Joined with the number to search the source site as "prefix + number". Other series need a different prefix, e.g. XiuRen Extra FW or AIG No.; it can also be overridden on the edit screen.', 'wp-genius' ),
 						),
 					),
 				),

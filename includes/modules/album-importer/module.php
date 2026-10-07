@@ -563,7 +563,7 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 
 		add_meta_box(
 			'w2p-album-fetch',
-			__( '套图补齐（xiuren.biz）', 'wp-genius' ),
+			__( 'Fetch Missing Images (xiuren.biz)', 'wp-genius' ),
 			array( $this, 'render_fetch_metabox' ),
 			'albums',
 			'side',
@@ -595,7 +595,7 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 		$post_id = isset( $_POST['post_id'] ) ? absint( $_POST['post_id'] ) : 0;
 
 		if ( ! $post_id || 'albums' !== get_post_type( $post_id ) ) {
-			wp_send_json_error( __( '不是有效的图集文章。', 'wp-genius' ) );
+			wp_send_json_error( __( 'Not a valid album post.', 'wp-genius' ) );
 		}
 
 		if ( ! current_user_can( 'edit_post', $post_id ) ) {
@@ -611,10 +611,27 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 		}
 
 		// 浏览器代抓回传的原始结果。前端只在 n8n 报 network 失败时才会带这个字段。
+		//
+		// ⚠️ 体积上限不是防御性冗余，而是必需的：一套图 20 篇的响应含完整正文，
+		// 无上限就等于允许任何人往这个接口塞任意大小的 JSON，
+		// 撑爆 FPM（池子只有 6 个子进程、容器 1GiB）的内存。
+		// 上限按「单套图的实际大小 × 余量」定，超了直接拒，不做部分解析。
 		$raw = null;
 
 		if ( isset( $_POST['raw'] ) ) {
-			$decoded = json_decode( wp_unslash( $_POST['raw'] ), true ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- 是 JSON，交给下面的 is_array 与 n8n 侧的结构校验，逐字段净化没有意义。
+			$raw_json = wp_unslash( $_POST['raw'] );
+
+			if ( ! is_string( $raw_json ) || strlen( $raw_json ) > W2P_Album_Fetcher::MAX_RAW_BYTES ) {
+				wp_send_json_error(
+					sprintf(
+						/* translators: %s: size limit in megabytes */
+						__( 'Browser fallback payload is too large (limit: %s MB).', 'wp-genius' ),
+						(int) ( W2P_Album_Fetcher::MAX_RAW_BYTES / 1048576 )
+					)
+				);
+			}
+
+			$decoded = json_decode( $raw_json, true ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- 是 JSON，交给下面的 is_array 与 n8n 侧的结构校验，逐字段净化没有意义。
 
 			if ( is_array( $decoded ) ) {
 				$raw = $decoded;
@@ -631,7 +648,7 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 		// 失败时把整个结构交回前端 —— 前端要靠 reason / fetch_url 决定是否改用浏览器代抓。
 		if ( empty( $data['ok'] ) ) {
 			if ( empty( $data['message'] ) ) {
-				$data['message'] = __( '抓取失败，n8n 没有返回具体原因。', 'wp-genius' );
+				$data['message'] = __( 'Fetch failed — n8n gave no reason.', 'wp-genius' );
 			}
 
 			wp_send_json_error( $data );
@@ -846,19 +863,25 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 				'countKey' => W2P_Album_Fetcher::field_key( 'album-count' ),
 				'pubKey'   => W2P_Album_Fetcher::field_key( 'album-pub' ),
 				'i18n'     => array(
-					'fetching'          => __( '正在抓取，请稍候…', 'wp-genius' ),
-					'needNumber'        => __( '请先填写套图编号。', 'wp-genius' ),
-					'needSave'          => __( '文章还没保存，请先保存一次再抓取。', 'wp-genius' ),
-					'noEditor'          => __( '没找到正文编辑器，图片没有写进去。', 'wp-genius' ),
+					'fetching'          => __( 'Fetching, please wait...', 'wp-genius' ),
+					'needNumber'        => __( 'Enter the album number first.', 'wp-genius' ),
+					'needSave'          => __( 'This album has not been saved yet. Save it once before fetching.', 'wp-genius' ),
+					'noEditor'          => __( 'Content editor not found — the images were not inserted.', 'wp-genius' ),
 					/* translators: 1: number of images fetched, 2: album title */
-					'done'              => __( '已追加 %1$s 张图：%2$s', 'wp-genius' ),
-					'countSet'          => __( '数量已填', 'wp-genius' ),
-					'pubSet'            => __( '发行已填', 'wp-genius' ),
-					'failed'            => __( '抓取失败，请稍后重试。', 'wp-genius' ),
-					'browserFetch'      => __( '服务端连不上源站，正在用浏览器代抓…', 'wp-genius' ),
+					'done'              => __( 'Appended %1$s images: %2$s', 'wp-genius' ),
+					/* translators: %s: list of field labels that were filled, joined by locale-aware separator */
+					'appliedSuffix'     => __( '(%s)', 'wp-genius' ),
+					/* translators: %s: separator between field labels */
+					'listSeparator'     => __( ', ', 'wp-genius' ),
+					'countSet'          => __( 'image count filled', 'wp-genius' ),
+					'pubSet'            => __( 'release date filled', 'wp-genius' ),
+					'failed'            => __( 'Fetch failed. Please try again later.', 'wp-genius' ),
+					'browserFetch'      => __( 'Server cannot reach the source site — fetching through the browser...', 'wp-genius' ),
 					/* translators: %s: underlying error message */
-					'browserFailed'     => __( '浏览器代抓也失败了：%s', 'wp-genius' ),
-					'browserBadPayload' => __( '源站返回的不是预期格式。', 'wp-genius' ),
+					'browserFailed'     => __( 'Browser fallback fetch also failed: %s', 'wp-genius' ),
+					'browserBadPayload' => __( 'The source site returned an unexpected format.', 'wp-genius' ),
+					/* translators: %s: HTTP status code */
+					'browserHttpError'  => __( 'HTTP %s', 'wp-genius' ),
 				),
 			)
 		);

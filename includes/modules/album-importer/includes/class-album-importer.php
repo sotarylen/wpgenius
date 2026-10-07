@@ -1119,8 +1119,22 @@ class W2P_Album_Importer {
 		update_post_meta( $album_id, self::META_OFFSET, $next );
 
 		$finalized = null;
+
 		if ( $is_end ) {
-			$finalized = self::finalize_album( $album_id, $src_dir );
+			/*
+			 * ⚠️ 本批有失败项时**必须**传 `false` 跳过移动源目录。
+			 *
+			 * 曾经写成 `self::finalize_album( $album_id, $src_dir )` 无条件移动，
+			 * 后果是：一套 100 张里失败 30 张 → 照样收尾、照样把源目录移进 `_已导入/`，
+			 * 剩下 30 张永远补不回来（用户报「导入失败的文件夹也被移走，没法继续导入」）。
+			 *
+			 * 失败项不重试而是跳过：`import_one_image()` 以源路径为幂等键，
+			 * 重试同一批会把已入库的图重新走一遍全部流程（拷盘+生成缩略图+上传 MinIO），
+			 * 对确定性失败（源文件损坏、磁盘满）纯属浪费，而且前端 `nextBatch()`
+			 * 只要 done=false 就无限续跑——不跳过就是死循环。
+			 * 已入库的图靠幂等键本来就该在的都在，缺的那几张由用户手工补。
+			 */
+			$finalized = self::finalize_album( $album_id, empty( $failed ) ? $src_dir : false );
 		}
 
 		$elapsed_ms  = (int) round( ( microtime( true ) - $batch_started ) * 1000 );
@@ -1299,9 +1313,15 @@ class W2P_Album_Importer {
 	 * 正则直接命中，与站点既有形态一致；兜底再按 `menu_order ASC` 取第一张
 	 * （`import_one_image()` 现在会写篇内序号，所以这个兜底是确定的）。
 	 *
-	 * @param int    $album_id 图集 post ID。
-	 * @param string $src_dir  源目录；读不到时回退到创建时记录的路径。
+	 * @param int        $album_id 图集 post ID。
+	 * @param string|bool $src_dir  源目录；传 `false` 表示**只收尾、不移动源目录**。
 	 * @return array|WP_Error
+	 *
+	 * $src_dir 的三态语义（别混）：
+	 *  - 非空字符串：收尾后移动这个目录。
+	 *  - 空字符串：收尾后移动 meta 里记录的目录（老调用方语义，保持不变）。
+	 *  - `false`：**只收尾，不移动**。给「本批有失败项」的路径用——
+	 *                源目录必须留在原地，否则失败的那几张再也补不回来。
 	 */
 	public static function finalize_album( $album_id, $src_dir = '' ) {
 		$album_id = (int) $album_id;
@@ -1343,12 +1363,19 @@ class W2P_Album_Importer {
 
 		// 收尾成功**之后**才移动源图 —— 顺序是关键：移动失败绝不能把「已导入」这个事实回滚掉。
 		// 移动是 fail-soft 的，失败只记一行日志 + 把 message 带回去，文章状态不受影响。
-		$move_src = ( '' !== $src_dir ) ? $src_dir : (string) get_post_meta( $album_id, self::META_SRC_DIR, true );
+		//
+		// `false` = 调用方明确要求留在原地（本次导入有失败项，见 import_image_batch 的注释）。
+		// 这里**不能**回退去读 meta 里的 META_SRC_DIR —— 那会把「不要动」的意图吃掉。
+		$move_src = '';
 		$move     = array(
 			'moved'   => false,
 			'path'    => '',
 			'message' => '',
 		);
+
+		if ( false !== $src_dir ) {
+			$move_src = ( '' !== $src_dir ) ? $src_dir : (string) get_post_meta( $album_id, self::META_SRC_DIR, true );
+		}
 
 		if ( '' !== $move_src ) {
 			$move = self::move_set_to_done( $move_src );

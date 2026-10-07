@@ -191,8 +191,13 @@
 			.replace( '%1$s', data.count )
 			.replace( '%2$s', data.title || data.query );
 
+		// 「已回填：数量、发行」这类后缀的括号与分隔符都走 i18n ——
+		// 中文顿号在英文界面下是错的，而硬编码分隔符没法翻译。
 		if ( applied.length ) {
-			message += '（' + applied.join( '、' ) + '）';
+			message += P.i18n.appliedSuffix.replace(
+				'%s',
+				applied.join( P.i18n.listSeparator )
+			);
 		}
 
 		setStatus( message, 'ok' );
@@ -245,7 +250,9 @@
 		return window.fetch( fetchUrl, { credentials: 'omit' } )
 			.then( function ( response ) {
 				if ( ! response.ok ) {
-					throw new Error( 'HTTP ' + response.status );
+					throw new Error(
+						P.i18n.browserHttpError.replace( '%s', response.status )
+					);
 				}
 
 				return response.json();
