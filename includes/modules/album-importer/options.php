@@ -66,6 +66,41 @@ return array(
 						),
 					),
 				),
+
+				// Tab 3: 套图补齐（albums 编辑页按钮要用的 n8n 配置）
+				array(
+					'title'  => __( 'Fetch', 'wp-genius' ),
+					'icon'   => 'fa-solid fa-cloud-arrow-down',
+					'fields' => array(
+						array(
+							'type'    => 'subheading',
+							'content' => __( '套图补齐（xiuren.biz）', 'wp-genius' ),
+						),
+						array(
+							'type'    => 'content',
+							'content' => '<p class="w2p-help">'
+								. esc_html__( '在 albums 编辑页点「从 xiuren.biz 抓取图片」，由 PHP 转发到下面的 n8n webhook；n8n 按编号取回图片地址后，前端把 <img> 追加到正文末尾并回填「数量」「发行」字段。', 'wp-genius' )
+								. '</p>'
+								. '<p class="w2p-help">'
+								. esc_html__( '用容器名而不是 localhost：php 容器与 n8n 同属 lnmp_default 网络，容器名可直接解析；浏览器则因为 HTTPS 页面不能发 HTTP 请求，只能走这一层同源代理。', 'wp-genius' )
+								. '</p>',
+						),
+						array(
+							'id'      => 'album_fetch_webhook',
+							'type'    => 'text',
+							'title'   => __( 'n8n Webhook URL', 'wp-genius' ),
+							'default' => 'http://n8n:5678/webhook/xiuren-album',
+							'desc'    => __( '对应 n8n 里的「xiuren album fetch (webhook)」工作流；该工作流必须是激活状态，生产地址才是 /webhook/ 而不是 /webhook-test/。', 'wp-genius' ),
+						),
+						array(
+							'id'      => 'album_fetch_prefix',
+							'type'    => 'text',
+							'title'   => __( '编号前缀', 'wp-genius' ),
+							'default' => 'XiuRen Vol.',
+							'desc'    => __( '抓取时拼成「前缀 + 编号」去源站搜索。其他系列可改，例如 XiuRen Extra FW 或 AIG No.；编辑页上也能临时改。', 'wp-genius' ),
+						),
+					),
+				),
 			),
 		),
 	),
