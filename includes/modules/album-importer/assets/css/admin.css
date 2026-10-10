@@ -1,41 +1,49 @@
 /**
  * Album Importer — admin styles
  *
- * 全部选择器收敛在 #w2p-album-importer 之下，避免与其它模组 / 主题互相污染。
- * 只复用 core.css 已提供的 .w2p-btn* 与 .w2p-badge 基础类；徽章配色与进度条自带命名空间。
+ * 选择器一律收敛在 `#w2p-album-importer` 之下，避免与其它模组 / 主题互相污染。
+ * **唯一的例外是本文件开头的 `.w2p-album-mount-*` 那组**：挂载自检卡片已经收纳进
+ * 设置页的 Environment Check 面板（外面没有 `#w2p-album-importer` 这个容器），
+ * 所以那几条**不带前缀** —— 靠 `w2p-album-` 这个插件级命名空间兜住，不会撞。
+ * 改这组选择器时别顺手把前缀加回去，加了卡片就掉样式。
+ *
+ * 只复用 core.css 已提供的 .w2p-btn* / .w2p-badge / .w2p-env-card* 基础类；
+ * 徽章配色与进度条自带命名空间。
  *
  * @package WP_Genius
  * @subpackage Modules/AlbumImporter
  */
 
-#w2p-album-importer .w2p-album-mount-card {
+/* ---------- 挂载自检卡片（渲染在 Environment Check 面板，故不带 #w2p-album-importer 前缀） ---------- */
+
+.w2p-album-mount-card {
 	margin-bottom: 16px;
 }
 
-#w2p-album-importer .w2p-album-mount-path {
+.w2p-album-mount-path {
 	margin: 8px 0;
 	font-size: 12px;
 }
 
-#w2p-album-importer .w2p-album-mount-path code {
+.w2p-album-mount-path code {
 	background: #f0f0f1;
 	padding: 3px 6px;
 	border-radius: 3px;
 }
 
-#w2p-album-importer .w2p-album-mount-error {
+.w2p-album-mount-error {
 	color: #b32d2e;
 	font-weight: 500;
 	margin: 8px 0;
 }
 
-#w2p-album-importer .w2p-album-mount-hint {
+.w2p-album-mount-hint {
 	color: #646970;
 	font-size: 12px;
 	margin: 6px 0 0;
 }
 
-#w2p-album-importer .w2p-album-mount-samples {
+.w2p-album-mount-samples {
 	margin: 8px 0 0;
 	display: flex;
 	flex-wrap: wrap;
@@ -44,6 +52,31 @@
 	font-size: 12px;
 	color: #646970;
 }
+
+/* ---------- 结果区（第二态） ---------- */
+
+#w2p-album-importer .w2p-album-results-bar {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	margin: 0 0 12px;
+	flex-wrap: wrap;
+}
+
+/* 路径可能很长，允许它自己换行而不是把按钮挤走 */
+#w2p-album-importer .w2p-album-results-path {
+	flex: 1 1 240px;
+	min-width: 0;
+	font-family: Menlo, Consolas, monospace;
+	font-size: 12px;
+	color: #646970;
+	background: #f6f7f7;
+	padding: 4px 8px;
+	border-radius: 3px;
+	word-break: break-all;
+}
+
+/* ---------- 结果工具条 ---------- */
 
 #w2p-album-importer .w2p-album-toolbar {
 	display: flex;

@@ -98,11 +98,19 @@ class W2P_Album_Name_Parser {
 			$warnings[] = __( 'No release date found.', 'wp-genius' );
 		}
 
-		// 3. 编号：NO.2312 / No.3283 / VOL.001（大小写不敏感，保留前导零）
+		// 3. 编号，两种写法都认（大小写不敏感，保留前导零）：
+		//    ① NO.2312 / No.3283 / VOL.001 / VOL1041 —— 点与空格都可省（实测 `VOL1041` 真实存在）；
+		//    ② 第1012期 / 1012期 —— 中文「期」式（"第" 可有可无）。
+		//    两式分开匹配：先认 NO/VOL 前缀（语义最明确），认不到再看「期」后缀式。
+		//    顺序不能反——`Vol.1012期` 靠第 ① 式取 1012，若先跑 ② 也能取到，
+		//    但 ① 式更能覆盖 `No.1012` 这种没有「期」的。
 		$number = '';
 		if ( preg_match( '/(?:NO|VOL)\.?\s*(\d+)/iu', $rest, $m ) ) {
 			$number = (string) $m[1];
 			$rest   = preg_replace( '/' . preg_quote( $m[0], '/' ) . '/iu', ' ', $rest, 1 );
+		} elseif ( preg_match( '/第?\s*(\d+)\s*期/u', $rest, $m ) ) {
+			$number = (string) $m[1];
+			$rest   = preg_replace( '/' . preg_quote( $m[0], '/' ) . '/u', ' ', $rest, 1 );
 		} else {
 			$warnings[] = __( 'No serial number found.', 'wp-genius' );
 		}

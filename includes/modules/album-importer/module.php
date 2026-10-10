@@ -771,7 +771,6 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 					/* translators: %s: number of photo sets in this folder */
 					'scopeCollection'   => __( 'This folder will be expanded into %s photo sets.', 'wp-genius' ),
 					'scanning'          => __( 'Scanning, please wait...', 'wp-genius' ),
-					'scanEmpty'         => __( 'No photo sets found in this folder.', 'wp-genius' ),
 					'scanFailed'        => __( 'Scan failed.', 'wp-genius' ),
 					/* translators: 1: processed image count, 2: total image count */
 					'importing'         => __( 'Importing images: %1$s / %2$s', 'wp-genius' ),
@@ -799,6 +798,10 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 					'progressSets'      => __( 'Sets: %1$s / %2$s', 'wp-genius' ),
 					/* translators: 1: album title, 2: images done in it, 3: images in it */
 					'progressCurrent'   => __( 'Current: %1$s — %2$s / %3$s', 'wp-genius' ),
+					/* translators: %s: estimated remaining minutes */
+					'etaMinutes'        => __( 'About %s min left', 'wp-genius' ),
+					/* translators: %s: estimated remaining seconds */
+					'etaSeconds'        => __( 'About %s s left', 'wp-genius' ),
 					/* translators: %s: folder path the source was moved to */
 					'sourceMoved'       => __( 'Source folder moved to %s', 'wp-genius' ),
 					'sourceMoveFailed'  => __( 'Imported, but the source folder could not be moved.', 'wp-genius' ),

@@ -25,6 +25,7 @@
             this.images = [];
             this.currentIndex = 0;
             this.zoomLevel = 1;
+            this.actualSize = false; // true = 1:1 intrinsic pixels, false = fit to window
             this.isPlaying = false;
             this.playInterval = null;
             this.overlay = null;
@@ -127,9 +128,12 @@
             if (this.settings.lightbox_zoom_enabled) {
                 buttons.push(
                     this.createButton('zoom-in', this.i18n.zoomIn || 'Zoom In', '<i class="fas fa-search-plus"></i>'),
-                    this.createButton('zoom-out', this.i18n.zoomOut || 'Zoom Out', '<i class="fas fa-search-minus"></i>'),
-                    this.createButton('zoom-reset', this.i18n.zoomReset || 'Reset', '<i class="fas fa-compress"></i>')
+                    this.createButton('zoom-out', this.i18n.zoomOut || 'Zoom Out', '<i class="fas fa-search-minus"></i>')
                 );
+                // Toggles between fit-to-window and 1:1 actual size.
+                const $fitToggle = this.createButton('fit-toggle', this.i18n.actualSize || 'Actual Size (1:1)', '<i class="fas fa-compress"></i>');
+                this.$fitToggle = $fitToggle;
+                buttons.push($fitToggle);
             }
 
             // Set as featured
@@ -281,23 +285,40 @@
             this.$nextBtn.on('click', () => this.next());
 
             // Keyboard navigation
-            if (this.settings.lightbox_keyboard_nav) {
-                $(document).on('keydown.lightbox', (e) => {
-                    if (!this.overlay.hasClass('active')) return;
+            $(document).on('keydown.lightbox', (e) => {
+                if (!this.overlay.hasClass('active')) return;
 
-                    switch (e.key) {
-                        case 'Escape':
-                            this.close();
-                            break;
-                        case 'ArrowLeft':
-                            this.prev();
-                            break;
-                        case 'ArrowRight':
-                            this.next();
-                            break;
+                // Hardcoded shortcut: set current image as featured image.
+                // Cmd+F / Cmd+G (macOS), Alt+F (Windows/Linux).
+                // Only swallow the key when the action is actually available,
+                // so the browser find bar keeps working otherwise.
+                const key = String(e.key || '').toLowerCase();
+                const isSetFeaturedKey =
+                    (e.metaKey && (key === 'f' || key === 'g')) ||
+                    (e.altKey && key === 'f');
+                if (isSetFeaturedKey) {
+                    const $btn = this.$toolbar.find('[data-action="set-featured"]');
+                    if ($btn.length && !$btn.prop('disabled')) {
+                        e.preventDefault();
+                        this.setAsFeatured($btn);
+                        return;
                     }
-                });
-            }
+                }
+
+                if (!this.settings.lightbox_keyboard_nav) return;
+
+                switch (e.key) {
+                    case 'Escape':
+                        this.close();
+                        break;
+                    case 'ArrowLeft':
+                        this.prev();
+                        break;
+                    case 'ArrowRight':
+                        this.next();
+                        break;
+                }
+            });
 
             // Toolbar buttons
             this.$toolbar.on('click', '.wpg-lightbox-btn', function (e) {
@@ -363,8 +384,8 @@
                 case 'zoom-out':
                     this.zoomOut();
                     break;
-                case 'zoom-reset':
-                    this.resetZoom();
+                case 'fit-toggle':
+                    this.toggleFit();
                     break;
                 case 'set-featured':
                     this.setAsFeatured($btn);
@@ -570,9 +591,8 @@
                 this.$prevBtn.toggle(this.images.length > 1);
                 this.$nextBtn.toggle(this.images.length > 1);
 
-                // Reset zoom and drag state
-                this.zoomLevel = 1;
-                this.currentTranslate = { x: 0, y: 0 };
+                // Reset zoom, actual-size and drag state for the new image
+                this.resetZoom();
             }).catch((error) => {
                 this.$content.html('<div class="wpg-lightbox-error">Failed to load image</div>');
             });
@@ -656,9 +676,23 @@
         }
 
         /**
-         * Reset zoom
+         * Reset zoom back to fit-to-window
          */
         resetZoom() {
+            this.zoomLevel = 1;
+            this.actualSize = false;
+            this.currentTranslate = { x: 0, y: 0 };
+            this.applyZoom();
+        }
+
+        /**
+         * Toggle between fit-to-window and 1:1 actual size.
+         * Actual size is pure CSS (no max-* clamp), so the browser lays the
+         * image out at its intrinsic pixel dimensions. Overflowing the window
+         * is intentional -- dragging (already bound) is how you pan around it.
+         */
+        toggleFit() {
+            this.actualSize = !this.actualSize;
             this.zoomLevel = 1;
             this.currentTranslate = { x: 0, y: 0 };
             this.applyZoom();
@@ -683,6 +717,16 @@
             const transform = `translate(${this.currentTranslate.x}px, ${this.currentTranslate.y}px) scale(${this.zoomLevel})`;
             $img.css('transform', transform);
             $img.toggleClass('zoomed', this.zoomLevel > 1);
+            $img.toggleClass('actual-size', this.actualSize);
+            this.$content.toggleClass('actual-size', this.actualSize);
+
+            // Reflect the toggle state on the toolbar button.
+            if (this.$fitToggle) {
+                this.$fitToggle.toggleClass('active', this.actualSize)
+                    .attr('title', this.actualSize
+                        ? (this.i18n.fitToWindow || 'Fit to Window')
+                        : (this.i18n.actualSize || 'Actual Size (1:1)'));
+            }
 
             // Update cursor
             if (this.isImageOverflowing($img)) {

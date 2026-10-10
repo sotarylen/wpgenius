@@ -65,10 +65,32 @@ class W2P_Album_Importer {
 	/**
 	 * 单批处理的图片数（前端循环调用直到 done）。
 	 *
-	 * 单张约 0.97s（生成缩略图 + 原图与子尺寸上传 MinIO），批次只影响单个请求的时长、几乎不影响内存峰值。
-	 * 取 10：单个请求约 10s，远低于 FPM 的 request_terminate_timeout(600s)，同时把 HTTP 往返次数砍半。
+	 * 为什么取 25 而不是更小：**单张的固有开销才是大头**（生成缩略图 + 逐张上传 MinIO），
+	 * 而每个 Ajax 请求还要白付一次 WordPress 引导 + 插件加载 —— 实测 0.63~1.24s，与批次大小无关。
+	 * 批次越小，这笔固定开销被摊到每张图上就越贵：
+	 *
+	 *   批次  5 → 每张多摊 ~0.14s（引导 0.7s ÷ 5）
+	 *   批次 25 → 每张多摊 ~0.03s（引导 0.7s ÷ 25）
+	 *
+	 * ⚠️ 这笔账是「少白付引导」，**不等于实测更快**。2026-10-10 换序各跑一轮（25 先、5 后，
+	 * 避开冷启动）：523ms/张 对 496ms/张 —— 差异落在噪声里，量不到收益。取 25 的正当理由是
+	 * 「白付的引导更少、且重试幂等所以没有代价」，不是「量到了提速」；真收益要等卷变快、
+	 * 单张降到几十毫秒才显出来（那时批次 5 会白扔约 30% 在引导上）。
+	 *
+	 * 取 25 而非更大：单批约 25s，离 FPM 的 request_terminate_timeout(600s) 还有 20 倍余量；
+	 * 25→50 每张只再省 ~0.02s，换来进度条反馈变钝、单次超时要重跑的窗口更大 —— 不划算。
+	 *
+	 * 重试安全：客户端超时后重发同一个 offset 是幂等的 —— 幂等键是**源图路径**
+	 * （find_attachment_by_source），已入库的直接复用，不会重复入库、也不会往正文追加重复 <img>。
+	 *
+	 * 内存不受批次影响：图片是**一张一张串行**处理的，峰值取决于单张而不是累计张数；
+	 * 另有一道 min(100, ...) 的硬上限在 import_image_batch() 里。
+	 *
+	 * ⚠️ 别指望靠加并发提速：前端 CONCURRENCY 恒为 1（原因见该常量注释）。
+	 * 并发 2 还会让几个请求撞同一个目标文件名（wp_unique_filename 读磁盘现状，并发下算出同一个
+	 * 名字），advmo 上传随即报 No such file or directory。
 	 */
-	const DEFAULT_BATCH = 5;
+	const DEFAULT_BATCH = 25;
 
 	/** 单套图片数超过此值时在列表里告警（不阻断）。 */
 	const MAX_IMAGES_WARN = 8000;
@@ -137,6 +159,67 @@ class W2P_Album_Importer {
 			'error'    => '',
 			'samples'  => $samples,
 		);
+	}
+
+	/**
+	 * 挂载自检卡片（直接输出 HTML）。
+	 *
+	 * 渲染位置是设置页的 **Environment Check 面板**（由 class-admin-settings.php 调用），
+	 * 不再属于 Album Importer 自己的 tab —— 用户要求把它收纳进环境检测面板。
+	 *
+	 * 由此带来两个和原来不同的地方，改之前先想清楚：
+	 *  ① 卡片**不带** `#w2p-album-importer` 前缀（它已经不在那个容器里了），
+	 *     样式靠 `.w2p-album-mount-*` 自身的插件级命名空间兜住，见 assets/css/admin.css；
+	 *  ② 标题从 `Mount Check` 改成 `Album Importer Mount` —— 面板里并排有三四张卡，
+	 *     单说 "Mount Check" 看不出是哪个模组的。
+	 *
+	 * 卡片外壳复用 core.css 的 `.w2p-env-card`，与同面板其它卡片视觉一致。
+	 * 另外补上 5 条子目录样本：卡片一旦离开目录浏览器，光看一个路径没法判断挂载里到底有没有内容。
+	 *
+	 * ponytail: 不留 `$mount` 入参 —— 唯一调用方（class-admin-settings.php）从不传，
+	 * 属于「为永不变化的值留配置」。哪天真有第二个调用方要复用取好的状态，再加回去不迟。
+	 */
+	public static function render_mount_card() {
+		$mount = self::get_mount_status();
+		?>
+		<div class="w2p-env-card w2p-album-mount-card">
+			<div class="w2p-env-card-header">
+				<h4 class="w2p-env-card-title">
+					<i class="fa-solid fa-plug-circle-check"></i>
+					<?php esc_html_e( 'Album Importer Mount', 'wp-genius' ); ?>
+				</h4>
+				<span class="w2p-env-status <?php echo $mount['readable'] ? 'w2p-env-status--ok' : 'w2p-env-status--fail'; ?>">
+					<i class="fa-solid <?php echo $mount['readable'] ? 'fa-check' : 'fa-xmark'; ?>"></i>
+					<?php echo $mount['readable'] ? esc_html__( 'Readable', 'wp-genius' ) : esc_html__( 'Not Readable', 'wp-genius' ); ?>
+				</span>
+			</div>
+
+			<p class="w2p-album-mount-path">
+				<code><?php echo esc_html( $mount['root'] ); ?></code>
+			</p>
+
+			<?php if ( ! $mount['readable'] ) : ?>
+				<p class="w2p-album-mount-error">
+					<i class="fa-solid fa-triangle-exclamation"></i>
+					<?php echo esc_html( $mount['error'] ); ?>
+				</p>
+				<p class="w2p-album-mount-hint">
+					<?php esc_html_e( 'Declare the read-only mount on the php service in docker-compose.yml, then recreate the php container.', 'wp-genius' ); ?>
+				</p>
+			<?php else : ?>
+				<p class="w2p-album-mount-hint">
+					<?php esc_html_e( 'Everything below this path is browsable. Nothing is ever written back to the source.', 'wp-genius' ); ?>
+				</p>
+				<?php if ( ! empty( $mount['samples'] ) ) : ?>
+					<p class="w2p-album-mount-samples">
+						<?php foreach ( $mount['samples'] as $sample ) : ?>
+							<span class="w2p-badge"><?php echo esc_html( $sample ); ?></span>
+						<?php endforeach; ?>
+					</p>
+				<?php endif; ?>
+			<?php endif; ?>
+		</div>
+		<?php
 	}
 
 	/**
@@ -1568,15 +1651,24 @@ class W2P_Album_Importer {
 	}
 
 	/**
-	 * 规范化绝对路径：去 NUL/控制字符、去首尾空白、去末尾斜杠。
+	 * 规范化绝对路径：去 NUL/控制字符、去「根号之前」的空白、去末尾斜杠。
 	 * **不做** realpath（目录可能尚不存在）。
 	 *
-	 * ⚠️ **不要改用 `sanitize_text_field()` 来净化路径。** 它会把连续空白折叠成一个空格
-	 * （`_sanitize_text_fields()` 里的 `preg_replace( '/[\r\n\t ]+/', ' ', … )`），
-	 * 而磁盘上的目录名真的可能含连续空格 —— 实测
-	 * `[XIUREN秀人网] 2021 2022  陆萱萱 7800P 100套`（"2021" 与 "2022" 之间是**两个**空格）
-	 * 被折叠后路径就对不上磁盘，`is_dir()` 直接为假，前端只看到「Directory is not readable.」，
-	 * 而目录本身完全正常。
+	 * ⚠️ 两条铁律，改这个函数前先读完：
+	 *
+	 * ① **绝不用 `sanitize_text_field()` 净化路径。** 它会把连续空白折叠成一个空格
+	 *    （`_sanitize_text_fields()` 里的 `preg_replace( '/[\r\n\t ]+/', ' ', … )`），
+	 *    而磁盘上的目录名真的可能含连续空格 —— 实测
+	 *    `[XIUREN秀人网] 2021 2022  陆萱萱 7800P 100套`（"2021" 与 "2022" 之间是**两个**空格）
+	 *    被折叠后路径就对不上磁盘，`is_dir()` 直接为假，前端只看到「Directory is not readable.」。
+	 *
+	 * ② **绝不 trim() 整串路径。** 目录名可以以空格结尾，那个空格是名字的一部分 ——
+	 *    实测 `/mnt/pictures/Processing/1000~1046/[YOUMI尤蜜荟] 2023.12.08 Vol.1012 王雨纯 [100P-773MB]␠`
+	 *    （该批 46 个目录里 35 个如此，凡是带数量体积后缀的都中招）。trim 掉尾随空格后
+	 *    `is_dir()` 立刻为假 → `collect_images()` 返回空数组 → 界面显示「0 图片」，
+	 *    而目录本身完全正常。所以这里只 `ltrim()`（根号 "/" 之前不可能有目录名，去掉无害），
+	 *    尾部**一个字节都不动**。
+	 *
 	 * 路径的安全由「必须是绝对路径 + 禁 `..`」加上下游 `is_within()` 的 realpath 前缀校验负责，
 	 * **不靠改写路径内容**。
 	 *
@@ -1586,7 +1678,9 @@ class W2P_Album_Importer {
 	public static function sanitize_abs_path( $path ) {
 		// NUL 会让 PHP 8 的 is_dir() / realpath() 抛 ValueError；其余控制字符出现在路径里也无意义。
 		$path = preg_replace( '/[\x00-\x1F\x7F]/', '', (string) $path );
-		$path = trim( (string) $path );
+
+		// 只去根号之前的空白（绝对路径必以 "/" 开头，其前不可能有目录名）；尾部一律保留。
+		$path = ltrim( $path );
 		if ( '' === $path ) {
 			return '';
 		}
@@ -1599,6 +1693,7 @@ class W2P_Album_Importer {
 			return '';
 		}
 
+		// 只去末尾斜杠——那是分隔符，永远不属于目录名。
 		return rtrim( $path, '/' );
 	}
 

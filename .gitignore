@@ -51,3 +51,6 @@ w2p-cleanup-rollback.md
 wpgenius-backup*.zip
 # Translation template backups (e.g. wp-genius-backup-20260831.pot~)
 *.pot~
+
+# Verification run artifacts (scripts under docs/ are tracked, their output is not)
+docs/verify-*.result.json

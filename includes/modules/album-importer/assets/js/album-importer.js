@@ -33,7 +33,8 @@
 	/**
 	 * 单批请求的客户端超时（毫秒）。
 	 *
-	 * 一批 5 张真图要 30~40s（缩略图编码 + MinIO 上传），这里给足约 6 倍余量再判超时。
+	 * 服务端一批 25 张真图（DEFAULT_BATCH）实测约 25s（缩略图编码 + 逐张上传 MinIO），
+	 * 这里给到 240s，约 9 倍余量 —— 正常批次不该有任何机会碰到它。
 	 *
 	 * 为什么必须有：jQuery 的 `$.ajax` **默认不超时**。一旦 FPM 子进程被占满、
 	 * 请求挂在池子里，前端就永久停在 importing 状态（导航被冻结、按钮禁用）——
@@ -256,8 +257,37 @@
 	 */
 	function setNavFrozen(frozen) {
 		$('#w2p-album-up-btn, #w2p-album-open-btn, #w2p-album-scan-btn, #w2p-album-path').prop('disabled', frozen);
+		// 回第一态的按钮也要挡：导入途中换目录 = 屏幕上的行和队列里的 row 对不上号。
+		$('#w2p-album-change-btn').prop('disabled', frozen);
 		$('#w2p-album-select-new-btn, #w2p-album-check-all').prop('disabled', frozen || rows.length === 0);
 		$('#w2p-album-browser').toggleClass('w2p-album-browser-frozen', frozen);
+	}
+
+	/* ------------------------------------------------------------------ 两态切换 */
+
+	/**
+	 * 第一态：只显示目录选择。
+	 *
+	 * 两态是**互斥**的，必须显式切，不要图省事用一条 CSS 各自藏一半：
+	 * 进第二态的入口 `#w2p-album-scan-btn` 只在第一态里，
+	 * 回第一态的出口 `#w2p-album-change-btn` 只在第二态里 ——
+	 * 一旦切过去而没有出口，用户就再也改不了目录，只能刷新页面。
+	 */
+	function showPickerState() {
+		$('#w2p-album-picker').prop('hidden', false);
+		$('#w2p-album-results').prop('hidden', true);
+	}
+
+	/**
+	 * 第二态：只显示扫描结果。
+	 *
+	 * @param {string} path 本次扫描的目录；显示在结果标题条上，
+	 *                      目录选择器藏起来之后这是唯一能看出「这批结果是哪个目录」的地方。
+	 */
+	function showResultsState(path) {
+		$('#w2p-album-picker').prop('hidden', true);
+		$('#w2p-album-results').prop('hidden', false);
+		$('#w2p-album-results-path').text(path || '');
 	}
 
 	/* ------------------------------------------------------------------ 目录浏览 */
@@ -484,9 +514,16 @@
 	 * 扫描当前选中的目录。
 	 */
 	function doScan() {
-		var path = $.trim($('#w2p-album-path').val());
+		// 路径原样带走，**不要 trim 完再提交**：磁盘上真实目录名可能以空格结尾
+		// （见 class-album-importer.php::sanitize_abs_path 注释），trim 掉就再也找不到该目录。
+		// 这里只借 trim 的返回值判空。
+		//
+		// 判空用原生 String.prototype.trim() 而不是 $.trim()：后者 3.5 起已弃用、
+		// jQuery 4 里被彻底移除（本机实测 $.trim 直接 is not a function）。
+		// `|| ''` 兜住控件不在时 val() 返回 undefined 的情况。
+		var path = $('#w2p-album-path').val() || '';
 
-		if (!path) {
+		if (!path.trim()) {
 			window.w2p.toast(t('browseFailed', 'Failed to open the directory.'), 'warning');
 			return;
 		}
@@ -506,8 +543,12 @@
 				rows = res.data.rows || [];
 				renderRows();
 
+				// 只有扫描**成功**才切态（哪怕扫出 0 条也切）；失败不切，让用户留在选择器上改路径重试。
+				showResultsState(res.data.path);
+
 				if (rows.length === 0) {
-					$('#w2p-album-scan-summary').text(t('scanEmpty', 'No photo sets found in this folder.'));
+					// 「这个目录里没有」这句话由列表区的 #w2p-album-empty 承担，这里不再重复一遍。
+					$('#w2p-album-scan-summary').text('');
 					return;
 				}
 
@@ -553,7 +594,7 @@
 	 *
 	 * @param {jQuery}   $tr            行。
 	 * @param {Object}   row            数据。
-	 * @param {Function} reportProgress 回调 (done, total, title)。
+	 * @param {Function} reportProgress 回调 (done, total, title, timing)；timing 是服务端上一批的耗时统计。
 	 * @return {jQuery.Deferred} resolve 时给服务端最后一批的返回（含 finalized.move）。
 	 */
 	function importOneRow($tr, row, reportProgress) {
@@ -601,7 +642,9 @@
 								var data = batch.data;
 								offset = data.next_offset;
 
-								reportProgress(offset, data.total, row.title);
+								// data.timing 是这一批的实测耗时（服务端 import_image_batch 返回），
+								// 拿去算剩余时间 —— 别再在客户端掐表，那算进去的是网络往返而不是真实吞吐。
+								reportProgress(offset, data.total, row.title, data.timing);
 
 								if (data.done) {
 									dfd.resolve(data);
@@ -687,6 +730,64 @@
 			var failures = [];
 			var lastMove = '';
 
+			// ---- 剩余时间估算 ----
+			// 分母：队列里所有图集的图数之和（扫描时已数好，不用再问服务端）。
+			var totalImages = 0;
+			$.each(queue, function (i, item) {
+				totalImages += item.row.image_count || 0;
+			});
+
+			// 已导完图集的图数。正在跑的那几册不累计在这里，实时从 active[] 里读（见 imagesDone）。
+			var finishedImages = 0;
+
+			// 单张耗时的样本，只留最近 5 批。
+			// 用滑动平均而不是全程平均：同一册里前头的小图和后头的大图耗时能差一倍，
+			// 全程平均会让 ETA 越跑越偏；最近几批才代表眼下的真实速度。
+			var perImageSamples = [];
+
+			/**
+			 * 已经处理掉的图片总数（含正在跑的那几册已完成的张数）。
+			 *
+			 * @return {number}
+			 */
+			function imagesDone() {
+				var n = finishedImages;
+				$.each(active, function (key, info) {
+					n += info.done;
+				});
+				return n;
+			}
+
+			/**
+			 * 剩余时间文案；样本还不够或已跑完时返回空串（宁可不显示，也别报个瞎数）。
+			 *
+			 * @return {string}
+			 */
+			function etaText() {
+				if (!perImageSamples.length || totalImages <= 0) {
+					return '';
+				}
+
+				var avg = 0;
+				$.each(perImageSamples, function (i, ms) {
+					avg += ms;
+				});
+				avg = avg / perImageSamples.length;
+
+				var remaining = totalImages - imagesDone();
+				if (remaining <= 0 || avg <= 0) {
+					return '';
+				}
+
+				var seconds = Math.round((remaining * avg) / 1000);
+
+				if (seconds < 60) {
+					return t('etaSeconds', 'About %s s left', seconds);
+				}
+
+				return t('etaMinutes', 'About %s min left', Math.max(1, Math.round(seconds / 60)));
+			}
+
 			function refreshProgress() {
 				var latestKey = null;
 				var latestSeq = -1;
@@ -705,6 +806,11 @@
 					var info = active[latestKey];
 					fraction = info.total > 0 ? (info.done / info.total) : 0;
 					currentText = t('progressCurrent', 'Current: %1$s — %2$s / %3$s', info.title, info.done, info.total);
+				}
+
+				var eta = etaText();
+				if (eta) {
+					currentText += ' · ' + eta;
 				}
 
 				var overall = totalSets > 0 ? ((doneSets + fraction) / totalSets) * 100 : 0;
@@ -747,13 +853,23 @@
 				};
 				refreshProgress();
 
-				return importOneRow($tr, row, function (done, total, title) {
+				return importOneRow($tr, row, function (done, total, title, timing) {
 					active[key] = { title: title, done: done, total: total, seq: ++seq };
+
+					// 服务端每批都回一次实测单张耗时；只收正数，0 说明这批一张都没处理。
+					if (timing && timing.per_image_ms > 0) {
+						perImageSamples.push(timing.per_image_ms);
+						if (perImageSamples.length > 5) {
+							perImageSamples.shift();
+						}
+					}
+
 					refreshProgress();
 				})
 					.done(function (data) {
 						delete active[key];
 						doneSets++;
+						finishedImages += (data.total || 0);
 
 						$tr.removeClass('w2p-album-row-importing').addClass('w2p-album-row-done');
 						$tr.find('.w2p-album-cell-status').empty();
@@ -845,7 +961,8 @@
 			if (importing) {
 				return;
 			}
-			doBrowse($.trim($('#w2p-album-path').val()));
+			// 同 doScan：路径原样带走，尾随空格可能是目录名的一部分，trim 掉就打不开。
+			doBrowse($('#w2p-album-path').val());
 		});
 
 		// 路径框回车 = 打开
@@ -860,6 +977,13 @@
 		$(document).on('click', '#w2p-album-scan-btn', function () {
 			if (!importing) {
 				doScan();
+			}
+		});
+
+		// 回第一态改目录。没有这条出口，扫描按钮被藏起来之后就再也换不了目录了。
+		$(document).on('click', '#w2p-album-change-btn', function () {
+			if (!importing) {
+				showPickerState();
 			}
 		});
 
@@ -993,6 +1117,10 @@
 				doImport();
 			}
 		});
+
+		// 打开页面 = 第一态。服务端骨架本来就是这么渲染的，这里再钉一遍：
+		// 两态是 JS 维护的，别让初始态依赖标记有没有写对。
+		showPickerState();
 
 		// 首次加载：列出浏览起点的子目录（挂载不可读时 Open 是禁用的，直接跳过）
 		if (!$('#w2p-album-open-btn').prop('disabled')) {

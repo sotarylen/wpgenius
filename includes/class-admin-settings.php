@@ -379,6 +379,15 @@ class W2P_Admin_Settings {
 					</table>
 				</div>
 			<?php endif; ?>
+
+			<!-- 4. Album Importer Mount Card (the importer's own read-only check, moved up here) -->
+			<?php
+			// 模组被停用时（设置页 discover(true) 仍会 include 全部 module.php，所以正常情况这个类一定在）
+			// 也要能正常渲染这一页，故加一层 class_exists 守卫。与上面 Novel Manager 的写法一致。
+			if ( class_exists( 'W2P_Album_Importer' ) ) {
+				W2P_Album_Importer::render_mount_card();
+			}
+			?>
 		</div>
 		<?php
 		return ob_get_clean();
