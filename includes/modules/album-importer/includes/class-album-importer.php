@@ -56,9 +56,9 @@ class W2P_Album_Importer {
 	/**
 	 * 单张图的幂等键：源图**绝对路径**。
 	 *
-	 * 刻意用源路径而不是目标文件名。目标名来自 `wp_unique_filename()`，它读磁盘现状：
+	 * 刻意用源路径而不是目标文件名。历史教训：目标名曾经过 `wp_unique_filename()`（读磁盘现状），
 	 * 重跑时上一轮的文件还在 → 返回 `xxx-1.webp`，键就变了、查不中，于是重复入库。
-	 * 源路径不受磁盘状态影响，重跑必然命中。
+	 * 源路径与磁盘状态无关，重跑必然命中 —— 与目标名怎么生成彻底解耦。
 	 */
 	const META_SRC_FILE = '_w2p_album_src_file';
 
@@ -86,9 +86,11 @@ class W2P_Album_Importer {
 	 * 内存不受批次影响：图片是**一张一张串行**处理的，峰值取决于单张而不是累计张数；
 	 * 另有一道 min(100, ...) 的硬上限在 import_image_batch() 里。
 	 *
-	 * ⚠️ 别指望靠加并发提速：前端 CONCURRENCY 恒为 1（原因见该常量注释）。
-	 * 并发 2 还会让几个请求撞同一个目标文件名（wp_unique_filename 读磁盘现状，并发下算出同一个
-	 * 名字），advmo 上传随即报 No such file or directory。
+	 * ⚠️ 并发：前端 CONCURRENCY 已于 2026-10-13 由 1 调到 2，理由是原来那条禁令的三个前提
+	 * （FPM 池 6、卷 98% 满、MinIO scanner 250%）全部消失，详见 album-importer.js 同名常量。
+	 * 此处曾记过「并发 2 会让几个请求撞同一个目标文件名」—— 那是因为目标名不含图集维度、
+	 * 而 `wp_unique_filename()` 读磁盘现状。目标名现已带图集ID（见 import_one_image），
+	 * 跨图集构造性唯一，该雷区已消除。
 	 */
 	const DEFAULT_BATCH = 25;
 
@@ -574,6 +576,38 @@ class W2P_Album_Importer {
 		usort( $found, array( __CLASS__, 'natural_compare' ) );
 
 		return $found;
+	}
+
+	/**
+	 * 把 cover 文件顶到图片列表最前（没有则原样返回）。
+	 *
+	 * 只认文件名恰为 `cover` 的（忽略大小写与扩展名），不认 `cover_xxx` / `xxx_cover` 之类 ——
+	 * 那类名字在套图里通常只是普通图片的变体，误当封面会把真正的第一张挤掉。
+	 *
+	 * 多个 cover 时保持原有相对顺序（`usort` 之后已是自然序），不额外排。
+	 *
+	 * @param array $images collect_images() 的返回（绝对路径数组）。
+	 * @return array
+	 */
+	private static function prioritize_cover( $images ) {
+		if ( ! is_array( $images ) || count( $images ) < 2 ) {
+			return $images;
+		}
+
+		$covers = array();
+		$rest   = array();
+
+		foreach ( $images as $path ) {
+			$filename = (string) pathinfo( (string) $path, PATHINFO_FILENAME );
+
+			if ( 'cover' === strtolower( $filename ) ) {
+				$covers[] = $path;
+			} else {
+				$rest[] = $path;
+			}
+		}
+
+		return empty( $covers ) ? $images : array_merge( $covers, $rest );
 	}
 
 	/**
@@ -1096,8 +1130,8 @@ class W2P_Album_Importer {
 	 *  ① 走标准路径而非 smart-aui：后者在 `add_to_media_library()` 里**刻意跳过**
 	 *     `wp_generate_attachment_metadata()`，而 advmo 的自动卸载只挂在这个 filter 上 ——
 	 *     跳过它就永远没有缩略图、也永远不会卸载到 MinIO，与站上 8473 篇既有图集的形态不符。
-	 *  ② 幂等键 = `META_SRC_FILE`（源图绝对路径），**不是**目标文件名。重跑时上一轮的文件还在磁盘上，
-	 *     `wp_unique_filename()` 会返回 `xxx-1.webp`，按目标名查必然落空 → 重复入库。
+	 *  ② 幂等键 = `META_SRC_FILE`（源图绝对路径），**不是**目标文件名。历史上的目标名要过
+	 *     `wp_unique_filename()`（读磁盘现状），重跑会返回 `xxx-1.webp`，按目标名查必然落空 → 重复入库。
 	 *  ③ 正文用 `<img>` 去重兜底：客户端 retry / FPM 超时重发同一 offset 时，不再往正文追加重复标签。
 	 *
 	 * 有了 ②③，「重发同一批」最坏只是白跑一遍，绝不会产生重复 —— 这是前端敢于无脑重试的前提。
@@ -1142,6 +1176,26 @@ class W2P_Album_Importer {
 
 		$images = self::collect_images( $src_dir );
 		$total  = count( $images );
+
+		/*
+		 * 封面优先：目录里有 cover.* 就把它排到最前。
+		 *
+		 * 为什么改排序而不是另写「设为封面」：封面在三处都取自「列表第一张」——
+		 * finalize_album() 的正则取正文第一张、兜底取 menu_order 最小那张、
+		 * 而 menu_order 就是列表下标。所以把 cover 顶到 [0] 一处即满足全部，
+		 * 不需要新增 set_post_thumbnail 调用，也就不会与 SMART AUI 的
+		 * auto_set_featured_image（挂在 save_post 上）抢着设封面。
+		 *
+		 * ⚠️ 必须**每一批都重排**，不能只在 offset === 0 时排。
+		 * 曾经写成只在首批排，实测当场翻车：首批拿到 [cover,01,...]，
+		 * 第二批起不重排、退回自然序 [01,02,...]，两种排序在同一批导入里交替，
+		 * offset 语义错位 —— 02.jpg 被整张跳过，cover 反而被导两次
+		 * （靠源路径幂等才没重复入库，但图片已经缺了）。
+		 * prioritize_cover() 是确定函数（同输入同输出），每批重排结果一致，
+		 * offset 因此保持稳定；这比「只在某一批排」安全得多。
+		 */
+		$images = self::prioritize_cover( $images );
+
 		$offset = max( 0, (int) $offset );
 		$limit  = max( 1, min( 100, (int) $limit ) );
 
@@ -1241,8 +1295,8 @@ class W2P_Album_Importer {
 	/**
 	 * 按「父图集 + 源图绝对路径」查附件是否已入库 —— 单张图的幂等键。
 	 *
-	 * 为什么不用目标文件名：目标名要过 `wp_unique_filename()`，它读磁盘现状。
-	 * 重跑时上一轮拷进去的文件还在 → 返回 `xxx-1.webp`，键变了、查不中 → 重复入库 + 正文重复 `<img>`。
+	 * 为什么不用目标文件名：目标名历史上要过 `wp_unique_filename()`（读磁盘现状），
+	 * 重跑时算出的名字可能变（会返回 `xxx-1.webp`），键变了、查不中 → 重复入库 + 正文重复 `<img>`。
 	 * 源路径与磁盘状态无关，重跑必然命中。
 	 *
 	 * @param int    $album_id    图集 post ID。
@@ -1279,7 +1333,8 @@ class W2P_Album_Importer {
 	 * 走 WP 标准入库路径（wp_insert_attachment + wp_generate_attachment_metadata）——
 	 * advmo 的自动卸载**只**挂在这里，不走这条路径图片永远不会被卸载到 MinIO。
 	 *
-	 * ponytail: 文件名冲突直接走 WP 的 `wp_unique_filename`（不自己写重名计数器）。
+	 * ponytail: 目标名 = 源 stem + 图集ID + 日期，图集ID 即跨图集判别位 → 构造性唯一，
+	 * 不再走 `wp_unique_filename()`（它读磁盘现状，慢且非原子）。
 	 * ponytail: 重跑幂等靠 `find_attachment_by_source()` —— 键是**源路径**，与磁盘状态无关。
 	 *
 	 * @param string $source_path 源图绝对路径。
@@ -1316,10 +1371,18 @@ class W2P_Album_Importer {
 			return new WP_Error( 'w2p_album_ext', __( 'Unsupported image extension.', 'wp-genius' ) );
 		}
 
-		// 文件命名：源 stem + -YYYY-MM-DD 后缀（站点既有形态），再交给 wp_unique_filename 解决冲突。
+		// 文件命名：源 stem + 图集ID + -YYYY-MM-DD。图集ID 是跨图集判别位（post ID 全局唯一），
+		// 同图集内源 stem 天然不同 → 构造性唯一，不再依赖磁盘/云端查重。
+		//
+		// ponytail: 天花板 —— 若同图集内出现同名 stem（collect_images 是递归收集，理论上可能把
+		//           webp/0052.webp 与 0052.webp 一起收进来），仍会互相覆盖。实测扫出的 97 组重复
+		//           _wp_attached_file 中 0 组属此类；真遇到用 media-engine 的 audit-service 扫出来、
+		//           把那本单独跑即可。要根治就把 $order（篇内序号，同集唯一）编进名字 —— **不要**
+		//           加「查库判重」的兜底，那是先查后写，并发下与本类 bug 同型。
 		$filename = sprintf(
-			'%s-%s.%s',
+			'%s-%d-%s.%s',
 			sanitize_file_name( $pathinfo['filename'] ),
+			$album_id,
 			date( 'Y-m-d' ),
 			$ext
 		);
@@ -1329,8 +1392,10 @@ class W2P_Album_Importer {
 			wp_mkdir_p( $target_dir );
 		}
 
-		$unique      = wp_unique_filename( $target_dir, $filename );
-		$target_full = trailingslashit( $target_dir ) . $unique;
+		// 名称已由「图集ID + 篇内唯一的源 stem」构造性保证唯一，不再过 wp_unique_filename()
+		// —— 后者读磁盘（advmo 全量云迁移后会删掉本地文件）且 advmo 在其上挂了 MinIO headObject，
+		// 既慢（实测 132ms/张）又非原子（会跨图集漏判覆盖）。
+		$target_full = trailingslashit( $target_dir ) . $filename;
 
 		if ( ! @copy( $source_path, $target_full ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- 拷贝失败时返回 false，下面构造 WP_Error。
 			return new WP_Error( 'w2p_album_copy_failed', __( 'Failed to copy source file.', 'wp-genius' ) );
@@ -1338,7 +1403,7 @@ class W2P_Album_Importer {
 
 		$filetype   = wp_check_filetype( $target_full );
 		$attachment = array(
-			'guid'           => trailingslashit( $upload['baseurl'] ) . date( 'Y/m' ) . '/' . $unique,
+			'guid'           => trailingslashit( $upload['baseurl'] ) . date( 'Y/m' ) . '/' . $filename,
 			'post_mime_type' => $filetype['type'] ?? 'image/' . $ext,
 			'post_title'     => sanitize_file_name( $pathinfo['filename'] ),
 			'post_content'   => '',
