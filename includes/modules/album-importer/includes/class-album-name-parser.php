@@ -64,7 +64,9 @@ class W2P_Album_Name_Parser {
 	 *     @type string title      清洗后的标题（用户决策：直接采用目录名）
 	 *     @type string studio     前缀 [xxx] 内的原始串，未识别为 ''
 	 *     @type string date       发行日期 YYYYMMDD，未识别为 ''
+	 *     @type bool   date_missing 目录名里没找到发行日期（**不阻塞导入**，界面只做提示）
 	 *     @type string number     编号数字串（保留前导零），未识别为 ''
+	 *     @type bool   number_missing 目录名里没找到编号（**不阻塞导入**，界面只做提示）
 	 *     @type string remainder  摘掉 studio/日期/编号后的残余串，作描述默认值
 	 *     @type array  tokens     残余串细分出的候选词，供上层用词条字典匹配模特
 	 *     @type array  warnings   解析告警（已国际化的短句）
@@ -89,13 +91,19 @@ class W2P_Album_Name_Parser {
 			$warnings[] = __( 'No leading [studio] tag found.', 'wp-genius' );
 		}
 
-		// 2. 发行日期
-		$date = '';
+		// 2. 发行日期。
+		//
+		// 日期缺失**不是阻塞项**（2026-10-20 用户要求）：源盘里大量图集目录名本来就不带日期，
+		// 强制要求会让人根本勾不上复选框（warnings 非空 ⇒ 状态判为「需复核」⇒ 行被禁用）。
+		// 所以这里只留一个结构化标记 `date_missing`，由界面给个占位提示，日期留空或手填都行
+		// —— 服务端 apply_album_acf_fields() 对空日期是跳过，不会落脏值。
+		$date         = '';
+		$date_missing = false;
 		if ( preg_match( '#(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})#u', $rest, $m ) ) {
 			$date = sprintf( '%04d%02d%02d', (int) $m[1], (int) $m[2], (int) $m[3] );
 			$rest = preg_replace( '#' . preg_quote( $m[0], '#' ) . '#u', ' ', $rest, 1 );
 		} else {
-			$warnings[] = __( 'No release date found.', 'wp-genius' );
+			$date_missing = true;
 		}
 
 		// 3. 编号，两种写法都认（大小写不敏感，保留前导零）：
@@ -104,7 +112,8 @@ class W2P_Album_Name_Parser {
 		//    两式分开匹配：先认 NO/VOL 前缀（语义最明确），认不到再看「期」后缀式。
 		//    顺序不能反——`Vol.1012期` 靠第 ① 式取 1012，若先跑 ② 也能取到，
 		//    但 ① 式更能覆盖 `No.1012` 这种没有「期」的。
-		$number = '';
+		$number         = '';
+		$number_missing = false;
 		if ( preg_match( '/(?:NO|VOL)\.?\s*(\d+)/iu', $rest, $m ) ) {
 			$number = (string) $m[1];
 			$rest   = preg_replace( '/' . preg_quote( $m[0], '/' ) . '/iu', ' ', $rest, 1 );
@@ -112,7 +121,7 @@ class W2P_Album_Name_Parser {
 			$number = (string) $m[1];
 			$rest   = preg_replace( '/' . preg_quote( $m[0], '/' ) . '/u', ' ', $rest, 1 );
 		} else {
-			$warnings[] = __( 'No serial number found.', 'wp-genius' );
+			$number_missing = true;
 		}
 
 		// 4. 残余的方括号段一律是元信息噪声（前缀工作室已在第 1 步摘掉），整段丢弃。
@@ -122,14 +131,16 @@ class W2P_Album_Name_Parser {
 		$remainder = self::cleanup_spaces( $rest );
 
 		return array(
-			'title'      => $title,
-			'studio'     => $studio,
-			'date'       => $date,
-			'number'     => $number,
-			'remainder'  => $remainder,
-			'tokens'     => self::split_tokens( $remainder ),
-			'warnings'   => $warnings,
-			'structural' => self::is_structural_name( $raw ),
+			'title'          => $title,
+			'studio'         => $studio,
+			'date'           => $date,
+			'date_missing'   => $date_missing,
+			'number'         => $number,
+			'number_missing' => $number_missing,
+			'remainder'      => $remainder,
+			'tokens'         => self::split_tokens( $remainder ),
+			'warnings'       => $warnings,
+			'structural'     => self::is_structural_name( $raw ),
 		);
 	}
 

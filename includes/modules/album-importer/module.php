@@ -19,7 +19,17 @@ if ( ! defined( 'ABSPATH' ) ) {
 require_once __DIR__ . '/includes/class-album-name-parser.php';
 require_once __DIR__ . '/includes/class-album-importer.php';
 require_once __DIR__ . '/includes/class-album-renamer.php';
-require_once __DIR__ . '/includes/class-album-fetcher.php';
+
+/*
+ * WP-CLI：导入完整性审计。
+ *
+ * 放在类外、文件末尾注册：`WP_CLI` 在插件加载阶段就已定义，命令注册早于分发，
+ * 不依赖 `init` 是否被触发（`wp eval-file` 这类用法下 init 时序不保证）。
+ */
+if ( defined( 'WP_CLI' ) && WP_CLI ) {
+	require_once __DIR__ . '/includes/class-album-auditor.php';
+	WP_CLI::add_command( 'w2p album-audit', array( 'W2P_Album_Auditor', 'cli_audit' ) );
+}
 
 /**
  * Class W2P_AlbumImporterModule
@@ -162,10 +172,6 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 		add_action( 'wp_ajax_w2p_album_rename_recalc', array( $this, 'ajax_rename_recalc' ) );
 		add_action( 'wp_ajax_w2p_album_rename_apply', array( $this, 'ajax_rename_apply' ) );
 		add_action( 'wp_ajax_w2p_album_rename_rollback', array( $this, 'ajax_rename_rollback' ) );
-
-		// 套图补齐：albums 编辑页的按钮 → n8n webhook。
-		add_action( 'wp_ajax_w2p_album_fetch_images', array( $this, 'ajax_fetch_images' ) );
-		add_action( 'add_meta_boxes', array( $this, 'register_fetch_metabox' ) );
 
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_admin_scripts' ) );
 	}
@@ -551,113 +557,6 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 	}
 
 	/**
-	 * 在 albums 编辑页挂「套图补齐」元框。
-	 *
-	 * 站点用的是经典编辑器（us-core 用 use_block_editor_for_post_type → false 全局关掉了古腾堡），
-	 * 元框会落在正文下方的正常位置，不需要额外的区块侧栏适配。
-	 */
-	public function register_fetch_metabox() {
-		if ( ! post_type_exists( 'albums' ) ) {
-			return;
-		}
-
-		add_meta_box(
-			'w2p-album-fetch',
-			__( 'Fetch Missing Images (xiuren.biz)', 'wp-genius' ),
-			array( $this, 'render_fetch_metabox' ),
-			'albums',
-			'side',
-			'high'
-		);
-	}
-
-	/**
-	 * 渲染「套图补齐」元框。
-	 *
-	 * @param WP_Post $post 当前文章。
-	 */
-	public function render_fetch_metabox( $post ) {
-		$number = W2P_Album_Fetcher::get_number( $post->ID );
-		$prefix = W2P_Album_Fetcher::default_prefix();
-
-		include plugin_dir_path( __FILE__ ) . 'views/metabox-fetch.php';
-	}
-
-	/**
-	 * AJAX: 按编号去 xiuren.biz 抓一套图，交回前端回填。
-	 *
-	 * 只做转发与鉴权，不写库：正文与 ACF 字段都由前端写进编辑器缓冲，
-	 * 用户看过之后再自己保存。这样按钮不可能覆盖掉正在编辑的内容。
-	 */
-	public function ajax_fetch_images() {
-		check_ajax_referer( 'w2p_album_importer_nonce', 'nonce' );
-
-		$post_id = isset( $_POST['post_id'] ) ? absint( $_POST['post_id'] ) : 0;
-
-		if ( ! $post_id || 'albums' !== get_post_type( $post_id ) ) {
-			wp_send_json_error( __( 'Not a valid album post.', 'wp-genius' ) );
-		}
-
-		if ( ! current_user_can( 'edit_post', $post_id ) ) {
-			wp_send_json_error( __( 'Permission denied.', 'wp-genius' ) );
-		}
-
-		// 编号与前缀都是短文本，不涉及路径，用 sanitize_text_field 即可。
-		$number = isset( $_POST['number'] ) ? sanitize_text_field( wp_unslash( $_POST['number'] ) ) : '';
-		$prefix = isset( $_POST['prefix'] ) ? sanitize_text_field( wp_unslash( $_POST['prefix'] ) ) : '';
-
-		if ( '' === trim( $prefix ) ) {
-			$prefix = W2P_Album_Fetcher::default_prefix();
-		}
-
-		// 浏览器代抓回传的原始结果。前端只在 n8n 报 network 失败时才会带这个字段。
-		//
-		// ⚠️ 体积上限不是防御性冗余，而是必需的：一套图 20 篇的响应含完整正文，
-		// 无上限就等于允许任何人往这个接口塞任意大小的 JSON，
-		// 撑爆 FPM（池子只有 6 个子进程、容器 1GiB）的内存。
-		// 上限按「单套图的实际大小 × 余量」定，超了直接拒，不做部分解析。
-		$raw = null;
-
-		if ( isset( $_POST['raw'] ) ) {
-			$raw_json = wp_unslash( $_POST['raw'] );
-
-			if ( ! is_string( $raw_json ) || strlen( $raw_json ) > W2P_Album_Fetcher::MAX_RAW_BYTES ) {
-				wp_send_json_error(
-					sprintf(
-						/* translators: %s: size limit in megabytes */
-						__( 'Browser fallback payload is too large (limit: %s MB).', 'wp-genius' ),
-						(int) ( W2P_Album_Fetcher::MAX_RAW_BYTES / 1048576 )
-					)
-				);
-			}
-
-			$decoded = json_decode( $raw_json, true ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- 是 JSON，交给下面的 is_array 与 n8n 侧的结构校验，逐字段净化没有意义。
-
-			if ( is_array( $decoded ) ) {
-				$raw = $decoded;
-			}
-		}
-
-		$data = W2P_Album_Fetcher::fetch( $number, $prefix, $raw );
-
-		if ( is_wp_error( $data ) ) {
-			wp_send_json_error( $data->get_error_message() );
-		}
-
-		// n8n 无论成败都回 200 + JSON，所以要读 ok 字段而不是状态码。
-		// 失败时把整个结构交回前端 —— 前端要靠 reason / fetch_url 决定是否改用浏览器代抓。
-		if ( empty( $data['ok'] ) ) {
-			if ( empty( $data['message'] ) ) {
-				$data['message'] = __( 'Fetch failed — n8n gave no reason.', 'wp-genius' );
-			}
-
-			wp_send_json_error( $data );
-		}
-
-		wp_send_json_success( $data );
-	}
-
-	/**
 	 * 静态资产注册与参数注入
 	 *
 	 * @param string $hook 当前后台页面 hook。
@@ -666,12 +565,6 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 		$screen = get_current_screen();
 
 		if ( ! $screen ) {
-			return;
-		}
-
-		// albums 编辑页：只挂「套图补齐」按钮那一支，设置页那套资产不在这里加载。
-		if ( 'albums' === $screen->post_type && 'post' === $screen->base ) {
-			$this->enqueue_fetch_assets();
 			return;
 		}
 
@@ -787,6 +680,11 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 					'statusNoImage'     => __( 'No images', 'wp-genius' ),
 					'statusReview'      => __( 'Needs review', 'wp-genius' ),
 					'statusWarning'     => __( 'Warnings', 'wp-genius' ),
+					'dateOptional'      => __( 'Optional', 'wp-genius' ),
+					'dateMissing'       => __( 'No release date found in the folder name. You can leave it empty or type one.', 'wp-genius' ),
+					'numberOptional'    => __( 'Optional', 'wp-genius' ),
+					'numberMissing'     => __( 'No serial number found in the folder name. You can leave it empty or type one.', 'wp-genius' ),
+					'statusNoSort'      => __( 'Needs date or no.', 'wp-genius' ),
 					'stop'              => __( 'Stop', 'wp-genius' ),
 					'stopConfirm'       => __( 'Stop importing? Sets already finished stay imported; the one in progress can be resumed later.', 'wp-genius' ),
 					'stopped'           => __( 'Stopped. Finished sets are kept — scan again to resume the rest.', 'wp-genius' ),
@@ -805,6 +703,8 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 					/* translators: %s: folder path the source was moved to */
 					'sourceMoved'       => __( 'Source folder moved to %s', 'wp-genius' ),
 					'sourceMoveFailed'  => __( 'Imported, but the source folder could not be moved.', 'wp-genius' ),
+					/* translators: 1: images missing from the body, 2: source files that were never imported */
+					'importIncomplete'  => __( 'Incomplete: %1$s images missing from the body, %2$s source files not imported. The source folder was kept — scan again to resume.', 'wp-genius' ),
 					'tagDesc'           => __( 'Looks like a description, not a model. Click to create it as a model anyway.', 'wp-genius' ),
 					'studioNoTerm'      => __( 'No matching photostudio term; the studio will not be linked.', 'wp-genius' ),
 					'studioNone'        => __( '— no studio —', 'wp-genius' ),
@@ -819,72 +719,6 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 					'importFailedCount' => __( '%s failed.', 'wp-genius' ),
 					/* translators: %s: list of failed file names */
 					'failedFiles'       => __( 'Failed files: %s', 'wp-genius' ),
-				),
-			)
-		);
-	}
-
-	/**
-	 * albums 编辑页的「套图补齐」资产。
-	 *
-	 * 不复用设置页那套（admin.css / album-importer.js 都是按设置页 DOM 写的），
-	 * 另开一支只服务元框的 css + js，互不干扰。
-	 */
-	private function enqueue_fetch_assets() {
-		$module_url = plugin_dir_url( __FILE__ );
-		$js_file    = plugin_dir_path( __FILE__ ) . 'assets/js/album-fetcher.js';
-		$css_file   = plugin_dir_path( __FILE__ ) . 'assets/css/fetcher.css';
-
-		wp_enqueue_style(
-			'w2p-album-fetcher-css',
-			$module_url . 'assets/css/fetcher.css',
-			array(),
-			file_exists( $css_file ) ? filemtime( $css_file ) : W2P_VERSION
-		);
-
-		wp_enqueue_script(
-			'w2p-album-fetcher-js',
-			$module_url . 'assets/js/album-fetcher.js',
-			array( 'jquery' ),
-			file_exists( $js_file ) ? filemtime( $js_file ) : W2P_VERSION,
-			true
-		);
-
-		// 当前编辑中的文章。新建文章时若还没生成 auto-draft，这里会是 0，
-		// 前端据此提示「先保存一次再抓取」。
-		$current = get_post();
-		$post_id = ( $current instanceof WP_Post ) ? (int) $current->ID : 0;
-
-		wp_localize_script(
-			'w2p-album-fetcher-js',
-			'w2pAlbumFetchParams',
-			array(
-				'ajaxUrl'  => admin_url( 'admin-ajax.php' ),
-				'nonce'    => wp_create_nonce( 'w2p_album_importer_nonce' ),
-				'postId'   => $post_id,
-				// ACF 字段键交给前端，避免在 JS 里硬编码 field_xxxxx。
-				'countKey' => W2P_Album_Fetcher::field_key( 'album-count' ),
-				'pubKey'   => W2P_Album_Fetcher::field_key( 'album-pub' ),
-				'i18n'     => array(
-					'fetching'          => __( 'Fetching, please wait...', 'wp-genius' ),
-					'needNumber'        => __( 'Enter the album number first.', 'wp-genius' ),
-					'needSave'          => __( 'This album has not been saved yet. Save it once before fetching.', 'wp-genius' ),
-					'noEditor'          => __( 'Content editor not found — the images were not inserted.', 'wp-genius' ),
-					/* translators: 1: number of images fetched, 2: album title */
-					'done'              => __( 'Appended %1$s images: %2$s', 'wp-genius' ),
-					/* translators: %s: list of field labels that were filled, joined by locale-aware separator */
-					'appliedSuffix'     => __( '(%s)', 'wp-genius' ),
-					/* translators: %s: separator between field labels */
-					'listSeparator'     => __( ', ', 'wp-genius' ),
-					'countSet'          => __( 'image count filled', 'wp-genius' ),
-					'pubSet'            => __( 'release date filled', 'wp-genius' ),
-					'failed'            => __( 'Fetch failed. Please try again later.', 'wp-genius' ),
-					'browserFetch'      => __( 'Server cannot reach the source site — fetching through the browser...', 'wp-genius' ),
-					/* translators: %s: underlying error message */
-					'browserFailed'     => __( 'Browser fallback fetch also failed: %s', 'wp-genius' ),
-					'browserBadPayload' => __( 'The source site returned an unexpected format.', 'wp-genius' ),
-					/* translators: %s: HTTP status code */
-					'browserHttpError'  => __( 'HTTP %s', 'wp-genius' ),
 				),
 			)
 		);

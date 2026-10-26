@@ -663,3 +663,9 @@ Change folder 全局唯一且只在第二态、5 个 `<template>` 都还在且�
 （2026-10-10 换序实测 523 / 496 ms/张），主要来自卷扩容，**不是批量、不是 CPU**。
 剩下的 ~500 ms/张 是「缩略图 4 尺寸编码 + 逐张上传 MinIO」的固有成本；要再降只能减少
 单张工作量（少生成尺寸 / 延后卸载），属功能取舍，不在本轮。
+
+---
+
+> **2026-10-26 后续变更**：本文 13.4 提到的「套图补齐（Fetch Missing Images）」功能已整体移除
+> （`album-fetcher.js` / `fetcher.css` / `metabox-fetch.php` / `W2P_Album_Fetcher` 类 / 设置页 `Fetch` 标签页），
+> 该节关于 `album-fetcher.js` 的 `$.trim` 记账随之失效。详见 CHANGELOG「移除 (Removed)」段。

@@ -19,16 +19,28 @@
 	var stopRequested = false;
 
 	/**
-	 * 并发路数 —— **保持 1，别调大**。
+	 * 并发路数 —— 同时推进几本图集（`queue` 装的是专辑行，一本一个任务）。
 	 *
-	 * 实测（2026-10-02）：改成 2 之后，FPM 日志出现
-	 *   `server reached pm.max_children setting (6)` 与 `executing too slow (30s)`，
-	 * 单张耗时反而从 0.97s 涨到约 3s。说明瓶颈是**共享 I/O**（缩略图编解码 + MinIO 上传带宽），
-	 * 并发只是把同一份带宽切开，还额外占满只有 6 个子进程的池子 —— 池子一满，
-	 * 新的 Ajax 请求直接失败，前端就会「每行都显示失败」。
-	 * 要提速得减少单张工作量（少生成几个尺寸 / 延后卸载），不是加并发。
+	 * 2026-10-13 由 1 调到 2。原来的「保持 1，别调大」禁令（2026-10-02）建立在三个**已消失**的
+	 * 前提上，逐条核对如下：
+	 *   · 「FPM 池只有 6 个子进程」 → 现为 12（zz-custom-fpm.conf，2026-10-12 上调）
+	 *   · 「卷 98% 满、fsync 96ms」 → 现为 78% 满、fsync 3.4ms（实测，见 memory 2026-10-13）
+	 *   · 「MinIO scanner 空转吃 250% CPU」 → 已用 MINIO_SCANNER_SPEED=slowest 治到 ~4%
+	 * 现在的资源水位（真实导入实测，30s 窗口）：php 只占 0.695 核 / 配额 2.0，
+	 * 30 秒内仅被节流 1 次 46ms —— 一核都用不满，正是加并发的时候。
+	 *
+	 * 并发的执行形态：一本图集内部仍是**串行**推进（`runOne` 的 nextBatch 一次只发一个请求），
+	 * 并发只让**两本不同的图集**同时推进，各自的 offset 段互不重叠。
+	 *
+	 * 目标文件名现为**源 stem + 图集ID + 日期**（见 class-album-importer.php 的 import_one_image），
+	 * 图集ID 是跨图集判别位 → 并发两本也不会撞名。原先那条「目标名不含专辑维度、靠
+	 * `wp_unique_filename()` 读磁盘现状判重」的攻防已随该后缀引入作废 —— 它的实际代价是：
+	 * 各册共用 `000n.webp` 这类源名时，后导入的会盖掉先导入的（实测 6 组跨图集覆盖）。
+	 *
+	 * 收益上限：单张约 70% 是 CPU 计算、30% 是零碎等待 ⇒ Amdahl 上限约 1.54×。
+	 * 注意并发 2 约需 1.4 核，**若同时在后台浏览页面会顶到 php 的 2 核配额**。
 	 */
-	var CONCURRENCY = 1;
+	var CONCURRENCY = 2;
 
 	/**
 	 * 单批请求的客户端超时（毫秒）。
@@ -125,6 +137,12 @@
 		if (row.structural || row.suspected_collection || row.ambiguous_layers || row.too_large) {
 			return 'review';
 		}
+		// 排序依据缺失：发布日期与编号**都没有** ⇒ 没有任何可排序的基准，必须拦（2026-10-21 定）。
+		if (row.no_sort_key) {
+			return 'nosort';
+		}
+		// 其余「软」告警（工作室缺失、标题兜底、单独的日期/编号缺失等）**不阻塞导入**——
+		// 它们不影响排序依据，放行靠 isImportable() 把 warning 也纳入可选范围。
 		if (row.warnings && row.warnings.length) {
 			return 'warning';
 		}
@@ -132,16 +150,31 @@
 	}
 
 	/**
-	 * 是否默认勾选。
+	 * 是否允许勾选（复选框不被禁用）。
 	 *
-	 * 只有「新增」与「可续跑」默认勾；「有告警」「需人工确认」**不**默认勾。
-	 * 实测依据：默认浏览根下混着「老司机种子合集预览包」这种内含 3532 张 webp 预览图的伪图集
-	 * （无视频文件，任何格式检测都拦不住）。若告警行默认勾选，一次「全选导入」就会误建一篇 3627 张图的文章。
+	 * 放宽到 `new` / `resume` / `warning` 都能勾：软告警行（工作室缺失、标题兜底、
+	 * 单纯的日期或编号缺失）不影响排序依据，应当允许导入，只默认不勾、由用户手动确认。
+	 * 真正被禁用的是无图（noimage）、层级可疑（review）、无排序依据（nosort）。
 	 *
 	 * @param {Object} row 候选数据。
 	 * @return {boolean}
 	 */
 	function isImportable(row) {
+		var status = rowStatus(row);
+		return status === 'new' || status === 'resume' || status === 'warning';
+	}
+
+	/**
+	 * 是否**默认**勾选（渲染时自动打勾）。
+	 *
+	 * 只勾「新增」与「可续跑」；软告警行（warning）默认可勾但不自动勾，避免误批量导入。
+	 * 实测依据：浏览根下混着「老司机种子合集预览包」这种内含 3532 张 webp 预览图的伪图集
+	 * （无视频文件，任何格式检测都拦不住）。即便它是 warning 可勾，也该让用户显式确认。
+	 *
+	 * @param {Object} row 候选数据。
+	 * @return {boolean}
+	 */
+	function defaultCheck(row) {
 		var status = rowStatus(row);
 		return status === 'new' || status === 'resume';
 	}
@@ -388,7 +421,21 @@
 			$tr.find('.w2p-album-input-title').val(row.title);
 			$tr.find('.w2p-album-input-number').val(row.number);
 			// 界面显示/输入用 yyyy.mm.dd；提交后由服务端归一化回无点 Ymd 底库格式。
-			$tr.find('.w2p-album-input-date').val(row.date_display || row.date || '');
+			var $dateInput = $tr.find('.w2p-album-input-date').val(row.date_display || row.date || '');
+
+			// 日期/编号缺失：**都不阻塞导入**（服务端对空值跳过写入，且排序依据只要有一个就够），
+			// 只在输入框里留个占位提示，提醒这里可以留空、也可以手填。
+			if (row.date_missing) {
+				$dateInput
+					.attr('placeholder', t('dateOptional', 'Optional'))
+					.attr('title', t('dateMissing', 'No release date found in the folder name. You can leave it empty or type one.'));
+			}
+			var $numberInput = $tr.find('.w2p-album-input-number').val(row.number);
+			if (row.number_missing) {
+				$numberInput
+					.attr('placeholder', t('numberOptional', 'Optional'))
+					.attr('title', t('numberMissing', 'No serial number found in the folder name. You can leave it empty or type one.'));
+			}
 			$tr.find('.w2p-album-cell-count').text(row.image_count);
 
 			// 工作室：可编辑输入框（datalist 给既有词条候选），命中即用、不中即新建。
@@ -425,6 +472,8 @@
 				badge($status, t('statusNoImage', 'No images'), 'w2p-album-tag-err');
 			} else if (status === 'review') {
 				badge($status, t('statusReview', 'Needs review'), 'w2p-album-tag-warn');
+			} else if (status === 'nosort') {
+				badge($status, t('statusNoSort', 'Needs date or no.'), 'w2p-album-tag-err');
 			} else if (status === 'warning') {
 				badge($status, t('statusWarning', 'Warnings'), 'w2p-album-tag-warn');
 			} else {
@@ -440,7 +489,7 @@
 
 			var $check = $tr.find('.w2p-album-row-check');
 			if (isImportable(row)) {
-				$check.prop('checked', true);
+				$check.prop('checked', defaultCheck(row)).prop('disabled', false);
 			} else {
 				$check.prop('checked', false).prop('disabled', true);
 			}
@@ -868,6 +917,39 @@
 				})
 					.done(function (data) {
 						delete active[key];
+
+						var finalized = data.finalized || {};
+
+						/*
+						 * 收尾校验没过：源图没全部入库 / 正文缺图。
+						 * 这时候**不能**打 ✓ —— 打了用户就以为导完了，而源目录其实还留在原地。
+						 * 勾选框也不禁用：再点一次导入会走 create_album 的续跑分支
+						 * （state 是 incomplete 不是 done），把缺的补齐。
+						 */
+						if (finalized.incomplete) {
+							doneSets++;
+							finishedImages += (data.total || 0);
+
+							$tr.removeClass('w2p-album-row-importing');
+							$tr.data('album-id', data.album_id);
+
+							var warn = t(
+								'importIncomplete',
+								'Incomplete: %1$s images missing from the body, %2$s source files not imported. The source folder was kept — scan again to resume.',
+								finalized.missing_content || 0,
+								finalized.missing_files || 0
+							);
+
+							$tr.find('.w2p-album-cell-status').empty();
+							badge($tr.find('.w2p-album-cell-status'), '!', 'w2p-album-tag-warn');
+							$tr.find('.w2p-album-cell-status').attr('title', warn);
+
+							failures.push({ dir: row.dirname, message: warn });
+							renderDiscardButton($tr, row);
+
+							return;
+						}
+
 						doneSets++;
 						finishedImages += (data.total || 0);
 

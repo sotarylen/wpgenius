@@ -66,41 +66,6 @@ return array(
 						),
 					),
 				),
-
-				// Tab 3: 套图补齐（albums 编辑页按钮要用的 n8n 配置）
-				array(
-					'title'  => __( 'Fetch', 'wp-genius' ),
-					'icon'   => 'fa-solid fa-cloud-arrow-down',
-					'fields' => array(
-						array(
-							'type'    => 'subheading',
-							'content' => __( 'Fetch Missing Images (xiuren.biz)', 'wp-genius' ),
-						),
-						array(
-							'type'    => 'content',
-							'content' => '<p class="w2p-help">'
-								. esc_html__( 'Use the "Fetch images from xiuren.biz" button on the albums edit screen. PHP forwards the request to the n8n webhook below; n8n resolves the image URLs by number, then the frontend appends them to the content and fills in the fields.', 'wp-genius' )
-								. '</p>'
-								. '<p class="w2p-help">'
-								. esc_html__( 'The container name is used rather than localhost because the php and n8n containers share the lnmp_default network and resolve each other by name. A browser cannot call this directly — an HTTPS page may not issue plain HTTP requests — so this same-origin proxy is the only path.', 'wp-genius' )
-								. '</p>',
-						),
-						array(
-							'id'      => 'album_fetch_webhook',
-							'type'    => 'text',
-							'title'   => __( 'n8n Webhook URL', 'wp-genius' ),
-							'default' => 'http://n8n:5678/webhook/xiuren-album',
-							'desc'    => __( 'Maps to the "xiuren album fetch (webhook)" workflow in n8n. That workflow must be active — only then is the production path /webhook/ instead of /webhook-test/.', 'wp-genius' ),
-						),
-						array(
-							'id'      => 'album_fetch_prefix',
-							'type'    => 'text',
-							'title'   => __( 'Number Prefix', 'wp-genius' ),
-							'default' => 'XiuRen Vol.',
-							'desc'    => __( 'Joined with the number to search the source site as "prefix + number". Other series need a different prefix, e.g. XiuRen Extra FW or AIG No.; it can also be overridden on the edit screen.', 'wp-genius' ),
-						),
-					),
-				),
 			),
 		),
 	),

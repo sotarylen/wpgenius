@@ -436,6 +436,11 @@ class W2P_Album_Importer {
 			'studio_term'          => $studio_term,
 			'date'                 => $parsed['date'],
 			'date_display'         => self::format_date_display( $parsed['date'] ),
+			// 日期 / 编号缺失都只做界面提示，**不进 warnings**：warnings 会让前端把整行判成「需复核」
+			// 并禁用勾选框。真正的「无排序依据」是两者**同时**缺失（2026-10-21 定）——那种才该拦。
+			'date_missing'         => ! empty( $parsed['date_missing'] ),
+			'number_missing'       => ! empty( $parsed['number_missing'] ),
+			'no_sort_key'          => ! empty( $parsed['date_missing'] ) && ! empty( $parsed['number_missing'] ),
 			'number'               => $parsed['number'],
 			'models'               => $models_matched,
 			'models_new'           => $models_new,
@@ -1199,14 +1204,8 @@ class W2P_Album_Importer {
 		$offset = max( 0, (int) $offset );
 		$limit  = max( 1, min( 100, (int) $limit ) );
 
-		$slice     = array_slice( $images, $offset, $limit );
-		$failed    = array();
-		$img_lines = array();
-
-		// 读取正文一次，用于检测本批 attachment 是否已被 append（客户端 retry / FPM 超时重发同一批的去重）。
-		// 只靠 import_one_image 的幂等还不够：那只能保证不重复入库，
-		// 命中已存在的附件后若照样 append，正文仍会出现重复 `<img>`。
-		$content = (string) get_post_field( 'post_content', $album_id );
+		$slice  = array_slice( $images, $offset, $limit );
+		$failed = array();
 
 		// 每张图独立处理：拷源图到 uploads/YYYY/MM/ → wp_insert_attachment → wp_generate_attachment_metadata。
 		// 后者会触发 wp_generate_attachment_metadata filter → advmo 自动卸载到 MinIO。
@@ -1219,36 +1218,13 @@ class W2P_Album_Importer {
 					'file'    => wp_basename( $source_path ),
 					'message' => $result->get_error_message(),
 				);
-				continue;
 			}
-
-			$attachment_id = (int) $result['attachment_id'];
-
-			// 幂等：attachment 已存在于正文（retry 时常见） → 不再 append。
-			// 用 `wp-image-{id}` 类名 + 末尾空格，确保不误判 `wp-image-12` 撞 `wp-image-123`。
-			if ( false !== strpos( $content, 'wp-image-' . $attachment_id . ' ' ) ) {
-				continue;
-			}
-
-			$img_lines[] = sprintf(
-				'<img class="wp-image-%d size-full" src="%s" />',
-				$attachment_id,
-				esc_url( $result['url'] )
-			);
-			// 同步更新本批检测用的 content 视图，下一次循环的 strpos 也能命中本张已写入的。
-			$content .= "\n" . end( $img_lines );
 		}
 
-		// 追加正文（主动写 wp-image-<id> 类，finalize_album 的 wp-image-(\d+) 正则继续命中）。
-		if ( ! empty( $img_lines ) ) {
-			$content = (string) get_post_field( 'post_content', $album_id );
-			wp_update_post(
-				array(
-					'ID'           => $album_id,
-					'post_content' => trim( $content . "\n" . implode( "\n", $img_lines ) ),
-				)
-			);
-		}
+		// 正文统一由附件反推（见 sync_content 注释）：幂等、去重、丢批自愈，都在这一个方法里。
+		// 旧写法「本批 $img_lines 追加到 get_post_field() 的正文」有两个洞：
+		// ① 两个请求同时在飞时后到者整段覆盖；② 丢的那批只能等下次全量对齐才补得回来。
+		$sync = self::sync_content( $album_id );
 
 		$next   = $offset + count( $slice );
 		$is_end = ( $next >= $total );
@@ -1278,14 +1254,15 @@ class W2P_Album_Importer {
 		$batch_count = count( $slice );
 
 		return array(
-			'album_id'    => $album_id,
-			'total'       => $total,
-			'processed'   => count( $img_lines ),
-			'next_offset' => $next,
-			'done'        => $is_end,
-			'failed'      => $failed,
-			'finalized'   => is_array( $finalized ) ? $finalized : null,
-			'timing'      => array(
+			'album_id'        => $album_id,
+			'total'           => $total,
+			'processed'       => count( $slice ) - count( $failed ),
+			'next_offset'     => $next,
+			'done'            => $is_end,
+			'failed'          => $failed,
+			'content_missing' => $sync['missing'],
+			'finalized'       => is_array( $finalized ) ? $finalized : null,
+			'timing'          => array(
 				'elapsed_ms'   => $elapsed_ms,
 				'per_image_ms' => $batch_count > 0 ? (int) round( $elapsed_ms / $batch_count ) : 0,
 			),
@@ -1387,7 +1364,10 @@ class W2P_Album_Importer {
 			$ext
 		);
 
-		$target_dir = trailingslashit( $upload['basedir'] ) . date( 'Y/m' );
+		// 落盘目录直接取 wp_upload_dir() 算好的 path —— 它已经包含了 core 的 YYYY/MM
+		// 和「上传目录分片」追加的 DD。此前这里自己拼 date( 'Y/m' )，会绕过 upload_dir 过滤器，
+		// 导致图册导入的图不落日期目录（2026-10-19 修复）。
+		$target_dir = trailingslashit( $upload['path'] );
 		if ( ! is_dir( $target_dir ) ) {
 			wp_mkdir_p( $target_dir );
 		}
@@ -1403,7 +1383,7 @@ class W2P_Album_Importer {
 
 		$filetype   = wp_check_filetype( $target_full );
 		$attachment = array(
-			'guid'           => trailingslashit( $upload['baseurl'] ) . date( 'Y/m' ) . '/' . $filename,
+			'guid'           => trailingslashit( $upload['url'] ) . $filename,
 			'post_mime_type' => $filetype['type'] ?? 'image/' . $ext,
 			'post_title'     => sanitize_file_name( $pathinfo['filename'] ),
 			'post_content'   => '',
@@ -1455,11 +1435,269 @@ class W2P_Album_Importer {
 	}
 
 	/**
-	 * 收尾：设封面 / 标记完成 / 移动源目录。
+	 * 直接读正文（绕过对象缓存）。
 	 *
-	 * 封面取**正文里第一张图**对应的附件 —— append 时主动写了 `<img class="wp-image-<id> size-full">`，
-	 * 正则直接命中，与站点既有形态一致；兜底再按 `menu_order ASC` 取第一张
-	 * （`import_one_image()` 现在会写篇内序号，所以这个兜底是确定的）。
+	 * 为什么不用 `get_post_field()`：它走 `get_post()` 的对象缓存。
+	 * mu-plugin `suspend-cache-on-album-import.php` 只挂起「新增」（`wp_cache_add`），
+	 * 不拦 `set` / `get` —— 导入期间只要有别的钩子把旧对象 set 回去，读到的就是旧正文。
+	 * 而正文是「读-改-写」的基线，基线读脏了，整批 25 行就会凭空消失。
+	 *
+	 * @param int $album_id 图集 post ID。
+	 * @return string
+	 */
+	private static function raw_content( $album_id ) {
+		global $wpdb;
+
+		return (string) $wpdb->get_var(
+			$wpdb->prepare( "SELECT post_content FROM {$wpdb->posts} WHERE ID = %d", (int) $album_id )
+		);
+	}
+
+	/**
+	 * 本篇的图片列表：按 `menu_order` 排序、按「落盘文件」去重。
+	 *
+	 * 为什么要去重：同名 stem 分处两层目录（`webp/001.webp` 与 `001.webp`）会落到同一个目标文件名，
+	 * 于是**同一张图有两条附件记录**。按附件行数去对正文，会把「重复附件」误判成「正文缺图」，
+	 * 重建后还会让同一张图在页面上出现两次（实测 2586489 一篇就有 24 条重复）。
+	 *
+	 * @param int $album_id 图集 post ID。
+	 * @return array<int,array{id:int,file:string}> 键是图片 id，按 menu_order 升序。
+	 */
+	private static function album_images( $album_id ) {
+		global $wpdb;
+
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT p.ID, pm.meta_value AS file
+				 FROM {$wpdb->posts} p
+				 LEFT JOIN {$wpdb->postmeta} pm ON pm.post_id = p.ID AND pm.meta_key = '_wp_attached_file'
+				 WHERE p.post_parent = %d AND p.post_type = 'attachment'
+				 ORDER BY p.menu_order ASC, p.ID ASC",
+				(int) $album_id
+			)
+		);
+
+		$images = array();
+		$seen   = array();
+
+		foreach ( (array) $rows as $row ) {
+			$id   = (int) $row->ID;
+			$file = (string) $row->file;
+
+			// 没有 `_wp_attached_file` 的附件属异常数据，按 id 各自算一张，不参与去重。
+			$key = '' !== $file ? $file : '#' . $id;
+
+			if ( isset( $seen[ $key ] ) ) {
+				continue;
+			}
+
+			$seen[ $key ]  = true;
+			$images[ $id ] = array(
+				'id'   => $id,
+				'file' => $file,
+			);
+		}
+
+		return $images;
+	}
+
+	/**
+	 * 把正文与附件对齐（幂等，可反复调用）。
+	 *
+	 * 这是「正文为什么会缺图」的根治点，不是补丁：
+	 *
+	 *  ① 读-改-写必须串行。客户端超时重发同一 offset 时会有两个请求同时在飞
+	 *     （`BATCH_RETRY`），后到者拿旧基线整段覆盖 → 先到者那 25 行直接消失。
+	 *     实测 16 篇图集「附件 50 / 正文 25」，少的永远是**第一批**。
+	 *     `GET_LOCK` 随连接释放，不会像 `add_option` 锁那样在进程被杀后永久残留。
+	 *  ② 以「附件」为准反推正文，而不是以「本批的 $img_lines」为准。
+	 *     旧写法只能补本批的行，上一批丢了就永远补不回来；这里每次都对全量，
+	 *     所以任何一批写入丢失都会在下一批自动修好。
+	 *
+	 * 重建 vs 追加：
+	 *  - 正文去掉 `<img>` 后是空白（纯机器生成）且不含本篇以外的 id → **按 menu_order 重建**。
+	 *    必须重建：缺的若是前几张，纯追加会把它们排到末尾，顺序就反了。
+	 *  - 否则只往末尾补缺 —— 人工改过的正文一个字都不动、不删任何已有内容。
+	 *
+	 * @param int $album_id 图集 post ID。
+	 * @return array{appended:int,missing:int,rebuilt:bool} missing = 写完复核仍缺的张数。
+	 */
+	public static function sync_content( $album_id ) {
+		global $wpdb;
+
+		$album_id = (int) $album_id;
+		$ids      = array_keys( self::album_images( $album_id ) );
+
+		if ( empty( $ids ) ) {
+			return array(
+				'appended' => 0,
+				'missing'  => 0,
+				'rebuilt'  => false,
+			);
+		}
+
+		$lock   = 'w2p_album_content_' . $album_id;
+		$locked = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 10)', $lock ) );
+
+		try {
+			$content = self::raw_content( $album_id );
+
+			preg_match_all( '/wp-image-(\d+)/', $content, $m );
+			$present = array_map( 'intval', (array) ( $m[1] ?? array() ) );
+
+			$missing_ids = array_values( array_diff( $ids, $present ) );
+
+			if ( empty( $missing_ids ) ) {
+				return array(
+					'appended' => 0,
+					'missing'  => 0,
+					'rebuilt'  => false,
+				);
+			}
+
+			// 纯机器生成的正文才允许重建；`$foreign` 非空说明正文里有别的篇的图，一律只追加。
+			$rebuilt = ( '' === trim( (string) preg_replace( '/<img[^>]*>/i', '', $content ) ) )
+				&& empty( array_diff( $present, $ids ) );
+
+			$wanted = $rebuilt ? array_flip( $ids ) : array_flip( $missing_ids );
+			$lines  = array();
+
+			foreach ( $ids as $id ) {
+				if ( ! isset( $wanted[ $id ] ) ) {
+					continue;
+				}
+
+				$url = wp_get_attachment_url( $id );
+
+				if ( ! $url ) {
+					continue;
+				}
+
+				$lines[] = sprintf( '<img class="wp-image-%d size-full" src="%s" />', $id, esc_url( $url ) );
+			}
+
+			if ( empty( $lines ) ) {
+				return array(
+					'appended' => 0,
+					'missing'  => count( $missing_ids ),
+					'rebuilt'  => false,
+				);
+			}
+
+			$new = $rebuilt ? implode( "\n", $lines ) : trim( $content . "\n" . implode( "\n", $lines ) );
+
+			wp_update_post(
+				array(
+					'ID'           => $album_id,
+					'post_content' => $new,
+				)
+			);
+
+			// 写后复核：`wp_insert_post()` 不检查 `$wpdb->update()` 的返回值，
+			// 写入失败是静默的。这里如实回读，缺就报缺 —— 收尾的校验会据此拦住移动。
+			$after = self::raw_content( $album_id );
+			$still = 0;
+
+			foreach ( $ids as $id ) {
+				if ( false === strpos( $after, 'wp-image-' . $id . ' ' ) ) {
+					++$still;
+				}
+			}
+
+			return array(
+				'appended' => count( $lines ),
+				'missing'  => $still,
+				'rebuilt'  => $rebuilt,
+			);
+		} finally {
+			if ( $locked ) {
+				$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+			}
+		}
+	}
+
+	/**
+	 * 校验一篇图集是否真的导完了 —— 移动源目录前的最后一道闸。
+	 *
+	 * 两个维度，缺一不可：
+	 *  - 源图 → 附件：源目录里每一张都要有对应附件（集合比对，不是数数）。
+	 *    源目录已不存在时跳过（无从校对），此时只能靠下面那条。
+	 *  - 图片 → 正文：每一张图都要在正文里有 `<img>`，否则前台就是少图。
+	 *    图片按「落盘文件」去重（见 `album_images()`），重复附件不算缺。
+	 *
+	 * @param int    $album_id 图集 post ID。
+	 * @param string $src_dir  源目录绝对路径；空或不存在则跳过文件比对。
+	 * @return array{complete:bool,imported:int,missing_content:int,missing_files:array}
+	 */
+	public static function check_complete( $album_id, $src_dir = '' ) {
+		global $wpdb;
+
+		$album_id = (int) $album_id;
+		$ids      = array_keys( self::album_images( $album_id ) );
+		$content  = self::raw_content( $album_id );
+
+		$missing_content = 0;
+
+		foreach ( $ids as $id ) {
+			if ( false === strpos( $content, 'wp-image-' . (int) $id . ' ' ) ) {
+				++$missing_content;
+			}
+		}
+
+		$missing_files = array();
+		$src_dir       = self::sanitize_abs_path( (string) $src_dir );
+
+		if ( '' !== $src_dir && is_dir( $src_dir ) ) {
+			$recorded = $wpdb->get_col(
+				$wpdb->prepare(
+					"SELECT pm.meta_value FROM {$wpdb->postmeta} pm
+					 INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+					 WHERE p.post_parent = %d AND p.post_type = 'attachment' AND pm.meta_key = %s",
+					$album_id,
+					self::META_SRC_FILE
+				)
+			);
+
+			// collect_images() 返回 realpath，与 META_SRC_FILE 同源，可以直接做差集。
+			$sources = self::collect_images( $src_dir );
+
+			/*
+			 * 源目录若已经被移进 `_已导入/`，collect_images() 拿到的是**新前缀**，
+			 * 而 META_SRC_FILE 记的是**移动前**的旧路径 —— 直接做差集会全量误判成「一张都没入库」。
+			 * 按 META_SRC_MOVED → META_SRC_DIR 的前缀映射换回去，再比。
+			 */
+			$moved = untrailingslashit( (string) get_post_meta( $album_id, self::META_SRC_MOVED, true ) );
+			$orig  = untrailingslashit( (string) get_post_meta( $album_id, self::META_SRC_DIR, true ) );
+
+			if ( '' !== $moved && '' !== $orig && 0 === strpos( untrailingslashit( $src_dir ), $moved ) ) {
+				$sources = array_map(
+					static function ( $path ) use ( $moved, $orig ) {
+						return $orig . substr( $path, strlen( $moved ) );
+					},
+					$sources
+				);
+			}
+
+			$missing_files = array_values( array_diff( $sources, (array) $recorded ) );
+		}
+
+		return array(
+			'complete'        => ( 0 === $missing_content ) && empty( $missing_files ),
+			'imported'        => count( (array) $ids ),
+			'missing_content' => $missing_content,
+			'missing_files'   => $missing_files,
+		);
+	}
+
+	/**
+	 * 收尾：对齐正文 / 设封面 / 校验完整性 / 标记完成 / 移动源目录。
+	 *
+	 * 封面取**正文里第一张图**对应的附件 —— 正文由 `sync_content()` 生成，
+	 * 主动写了 `<img class="wp-image-<id> size-full">`，正则直接命中，与站点既有形态一致；
+	 * 兜底再按 `menu_order ASC` 取第一张。
+	 *
+	 * **校验不通过一律不移动源目录**，state 记 `incomplete`（不是 `done`，
+	 * 所以重新扫描时该行显示 Resume，可以续跑补齐）。
 	 *
 	 * @param int        $album_id 图集 post ID。
 	 * @param string|bool $src_dir  源目录；传 `false` 表示**只收尾、不移动源目录**。
@@ -1477,10 +1715,14 @@ class W2P_Album_Importer {
 			return new WP_Error( 'w2p_album_invalid', __( 'Invalid album ID.', 'wp-genius' ) );
 		}
 
-		$content  = (string) get_post_field( 'post_content', $album_id );
+		// 收尾前先把正文对齐到附件：分批追加可能整批丢失（见 sync_content 的注释）。
+		// 放在取封面**之前**，这样缺的是前几张时重建后的顺序也正确，封面仍是第 1 张。
+		$sync = self::sync_content( $album_id );
+
+		$content  = self::raw_content( $album_id );
 		$cover_id = 0;
 
-		// append 时已经写了 `wp-image-<id>` 类，正则直接取。
+		// 正文里已经写了 `wp-image-<id>` 类，正则直接取。
 		if ( preg_match( '/wp-image-(\d+)/', $content, $m ) ) {
 			$cover_id = (int) $m[1];
 		}
@@ -1506,24 +1748,69 @@ class W2P_Album_Importer {
 			return new WP_Error( 'w2p_album_no_attachment', __( 'No images were imported.', 'wp-genius' ) );
 		}
 
+		// `false` = 调用方明确要求留在原地（本次导入有失败项，见 import_image_batch 的注释）。
+		// 这里**不能**回退去读 meta 里的 META_SRC_DIR —— 那会把「不要动」的意图吃掉。
+		$move_src = '';
+
+		if ( false !== $src_dir ) {
+			$move_src = ( '' !== $src_dir ) ? $src_dir : (string) get_post_meta( $album_id, self::META_SRC_DIR, true );
+		}
+
+		/*
+		 * ⚠️ 移动源目录**之前**必须校验 —— 这是本方法存在的意义。
+		 *
+		 * 曾经无条件 `state=done` + 移动，后果：一套 50 张里正文只写进 25 张、
+		 * 或 30 张根本没入库，照样把源目录移进 `_已导入/` —— 源图一走就再也没法补，
+		 * 用户实测 16 篇「附件全在、正文少 25 张」，另有 74 篇「附件数 < 源图数」。
+		 *
+		 * 校验用**解析后的** `$move_src`，不能直接传 `$src_dir`：空串的语义是「去 meta 里取」，
+		 * `is_dir('')` 为假会跳过文件比对、恒判通过 —— 那就等于没校验。
+		 */
+		$check = self::check_complete( $album_id, false === $src_dir ? '' : $move_src );
+
+		if ( false === $src_dir || ! $check['complete'] ) {
+			update_post_meta( $album_id, self::META_STATE, 'incomplete' );
+
+			if ( class_exists( 'W2P_Logger' ) ) {
+				W2P_Logger::warning(
+					sprintf(
+						'Album importer: album #%1$d left incomplete (content missing %2$d, source files not imported %3$d) — source folder kept.',
+						$album_id,
+						$check['missing_content'],
+						count( $check['missing_files'] )
+					),
+					'album-importer'
+				);
+			}
+
+			return array(
+				'album_id'        => $album_id,
+				'attachments'     => $check['imported'],
+				'cover_id'        => $cover_id,
+				'edit_link'       => get_edit_post_link( $album_id, 'raw' ),
+				'permalink'       => get_permalink( $album_id ),
+				'incomplete'      => true,
+				'missing_content' => $check['missing_content'],
+				'missing_files'   => count( $check['missing_files'] ),
+				'content_fixed'   => $sync['appended'],
+				'move'            => array(
+					'moved'   => false,
+					'path'    => '',
+					'message' => __( 'Source folder kept: the import is incomplete.', 'wp-genius' ),
+				),
+			);
+		}
+
 		set_post_thumbnail( $album_id, $cover_id );
 		update_post_meta( $album_id, self::META_STATE, 'done' );
 
 		// 收尾成功**之后**才移动源图 —— 顺序是关键：移动失败绝不能把「已导入」这个事实回滚掉。
 		// 移动是 fail-soft 的，失败只记一行日志 + 把 message 带回去，文章状态不受影响。
-		//
-		// `false` = 调用方明确要求留在原地（本次导入有失败项，见 import_image_batch 的注释）。
-		// 这里**不能**回退去读 meta 里的 META_SRC_DIR —— 那会把「不要动」的意图吃掉。
-		$move_src = '';
-		$move     = array(
+		$move = array(
 			'moved'   => false,
 			'path'    => '',
 			'message' => '',
 		);
-
-		if ( false !== $src_dir ) {
-			$move_src = ( '' !== $src_dir ) ? $src_dir : (string) get_post_meta( $album_id, self::META_SRC_DIR, true );
-		}
 
 		if ( '' !== $move_src ) {
 			$move = self::move_set_to_done( $move_src );

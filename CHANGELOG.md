@@ -8,6 +8,19 @@
 
 ### 修复 (Fixed)
 
+- **album-importer：目录名里没写发布日期不再挡住导入**。原先解析器把「没找到日期」计入 `warnings`，前端 `rowStatus()` 只要见到 `warnings` 非空就判为「Warnings / 需复核」，`isImportable()` 随即返回 false ⇒ 该行复选框被 `disabled`，连「Select only new」也勾不上（实测「新MYGIRL美媛馆+白金[4640p]1-86」整个文件夹 84 套全部卡死无法导入）。现在日期缺失改为结构化标记 `date_missing`（`W2P_Album_Name_Parser::parse()` 返回值新增该键），**不参与告警判定**；界面只在发布日期输入框留一个 `Optional` 占位提示，留空或手填都行。服务端 `apply_album_acf_fields()` 对空日期一直是跳过写入，不会落脏值；图片目标文件名用的是导入当天日期、不依赖 `album-pub`，所以空日期导入没有副作用。
+- **album-importer：缺编号也不再挡住导入，且「发布日期 / 编号至少有一个」才作为排序依据**（2026-10-21 定）。原先「No serial number found.」同样进 `warnings` 把整行锁死，导致 `[KeLaGirls] 2018.01.06《学姐的黑丝》姜璐` 这种「有日期没编号」的图集也导不进。现在编号缺失对称地降级为结构化标记 `number_missing`（不进 `warnings`）；前端新增「排序依据」硬规则：`no_sort_key`（日期与编号**同时**缺失）才判 `nosort` 并禁用勾选框，其余软告警（工作室缺失、标题兜底、单独的日期/编号缺失）一律放行——既允许导入，又保证每本图集至少有一个可排序的字段。`rowStatus()` 不再用「warnings 非空＝不可勾」一刀切，改由 `isImportable()` 显式允许 `new/resume/warning` 可勾、`noimage/review/nosort` 禁用；默认勾选仍只勾 `new/resume`，软告警行留给用户手动确认。
+
+- **album-importer：移动源目录前必须先校验导入完整性**（`finalize_album()`）。此前是无条件 `state=done` + 移进 `_已导入/`，实测出现「源目录 50 张、附件 50 个、正文只有 25 个 `<img>`」也照样移走；另有 76 篇附件数少于建篇时记录的源图数（`album-count`）同样被移走，源图一走就再也补不回来。现在收尾顺序为：**对齐正文 → 取封面 → 校验（源图集合 ⊆ 附件集合、每张图都在正文里）→ 通过才标记完成并移动**；不通过记 `state=incomplete`、源目录原地保留，重新扫描时该行显示 Resume 可续跑。
+- **正文整批丢失的根治**（新增 `sync_content()`）。旧写法是「读正文 → 拼本批 25 行 → `wp_update_post()` 覆盖」，两个请求同时在飞时（客户端 240s 超时重发同一 offset）后到者拿旧基线整段覆盖，先到者那批就凭空消失 —— 全站 16 篇图集少的永远是**第一批** 25 张。现在：① `GET_LOCK` 串行化「读-改-写」（随连接释放，不会像 `add_option` 锁那样残留）；② 正文以**附件**为准反推，每批全量对齐，任何一批丢失都会在下一批自动补回；③ 写后回读复核，缺就如实上报。正文是纯 `<img>`（未被人工改过）时按 `menu_order` 重建以修正顺序，否则只追加、不删任何已有内容。
+- **重复附件不再误判为缺图**（新增 `album_images()`）。同名 stem 分处两层目录会落到同一目标文件名，产生多条指向同一文件的附件；按附件行数对正文会把它们算成「正文缺图」，重建后还会让同一张图在页面出现两次。现按落盘文件去重后再比对。
+
+### 新增 (Added)
+
+- **`wp w2p album-audit`**：导入完整性体检。分三类报告——正文缺图（可自动修）、附件数少于 `album-count`（需重新导入/抓取）、正文图片多于附件（人工复核）。`--repair` 会改已发布文章，因此**必须**配 `--studio=<词条名>` 或 `--all` 明确范围。
+- **`docs/verify-album-import-integrity.php`**：上述闸门的自检脚本（24 条断言，覆盖正常导入、正文丢失自愈、缺源图拦截、本批失败拦截），逻辑改坏会直接变红。
+- 存量数据已按上述工具处理：46 篇「附件齐全但正文缺图」修复完成；76 篇「附件少于源图数」因源目录已被清理，本地无从补，保留报告待重新抓取。
+
 - **CI 的 `phpcs` job 恢复绿灯（WordPress-Extra）**：该 job 上一次通过已是 2026-09-08，红是既有技术债、不是某次改动引入。按三类处理，不搞「关掉报警」：
   - **真修**：`LIKE` 通配符改走 `%s` + `esc_like()`（media-engine url-fixer）；`postmeta` 计数改 `%d` 占位符列表（不再字符串拼 ID）；`prepare()` 内联进查询调用，消掉 WPCS 追不到的 `$sql` 中转变量（actor-scanner）；去掉嵌套的 `prepare()`（smart-aui orphan-bind）；两处 `else { if }` 摊平为 `elseif`；`count()` 移出 `for` 判断条件；17 处 i18n 补 `translators` 注释。
   - **收敛而非豁免**：`actor-scanner` 的全局函数 `w2p_actor_detect_post()` 收敛为类方法 `detect_post()`（全站唯一调用方本就在类内）；3 个 0 字节的 `index.php` 补上哨兵内容。
@@ -17,6 +30,11 @@
 ### 变更 (Changed)
 
 - `phpcbf` 自动修正 33 个文件的代码格式（等号对齐、空格等），无逻辑改动。
+
+### 移除 (Removed)
+
+- **album-importer：整体移除「套图补齐（Fetch Missing Images）」功能**。该功能在 albums 编辑页挂一个侧栏元框按钮，把套图编号转发给 n8n webhook 取回 xiuren.biz 的图集 URL，再由前端把 `<img>` 追加进正文并回填 ACF 字段。现整体删除：`W2P_Album_Fetcher` 类、`w2p-album-fetch` 元框、`w2p_album_fetch_images` AJAX 动作、配套的 `album-fetcher.js` / `fetcher.css`，以及设置页的 `Fetch` 标签页（含 `album_fetch_webhook` / `album_fetch_prefix` 两项设置，下次保存设置页时随 `album_importer_tabs` 一并清空，无需手动改库）。顺带修掉一个既有 bug：`W2P_Album_Fetcher::setting()` 读的是 `w2p_settings` 顶层，而实际值嵌套在 `album_importer_tabs` 下，导致设置页里改 n8n webhook 地址与编号前缀从未生效过、一直在用硬编码默认值——bug 随代码一并消失。
+- **album-importer：移除从未接线的源站采集实验代码**（`W2P_Album_Source` / `W2P_Album_Grabber` / `data/sources/xiuren.json`）。该链路从未被任何入口调用、从未发布过，删除不影响任何现有功能。
 
 ## [2.1.0] - 2026-10-03
 
