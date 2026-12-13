@@ -15,7 +15,7 @@ AI 驱动的自动化内容生成，支持多模型提供商（OpenAI / Anthropi
 
 ### 📚 小说管理（novel-manager）
 小说与章节综合管理，依赖 ACF 与 `novel` / `chapter` 自定义文章类型：
-- **批量导入**：DOCX / TXT 文档解析，两阶段预览微调 + 断点续传批量发布
+- **批量导入**：TXT / EPUB / HTML / PDF 文档解析，两阶段预览微调 + 断点续传批量发布
 - **索引重构**：自动识别分卷、中文数字/混合序号解析、批量重排章节序号
 - **级联删除**：删除小说时同步清理全部章节（含进度弹窗）
 
@@ -57,7 +57,6 @@ Lightbox 灯箱、视频优化、阅读模式、代码高亮。
 - WordPress 5.0+
 - PHP 7.4+
 - 可选：ACF 插件（novel-manager、actor-scanner 依赖）
-- 可选：PHPWord 库（novel-manager 解析 DOCX 用，模块内已集成）
 
 ## 安装方法
 

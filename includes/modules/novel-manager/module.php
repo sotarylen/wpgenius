@@ -45,7 +45,7 @@ class W2P_NovelManagerModule extends W2P_Abstract_Module {
 	 * 模块描述
 	 */
 	public static function description() {
-		return __( 'Manage novel and chapter content types: import DOCX/TXT documents with preview, auto-identify volumes and chapter indexes, rebuild indexes, and manage related chapters.', 'wp-genius' );
+		return __( 'Manage novel and chapter content types: import TXT, EPUB, HTML, or PDF with preview, auto-identify volumes and chapter indexes, rebuild indexes, and manage related chapters.', 'wp-genius' );
 	}
 
 	/**

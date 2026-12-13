@@ -733,13 +733,13 @@ jQuery(document).ready(function ($) {
 
         const fileInput = $('#w2p_novel_file')[0];
         if (!fileInput.files || !fileInput.files[0]) {
-            showToast('Please choose a novel file (.txt, .docx, .epub, .html, .pdf) to upload.', 'error');
+            showToast('Please choose a novel file (.txt, .epub, .html, .pdf) to upload.', 'error');
             return;
         }
 
         const uploadFile = fileInput.files[0];
-        if (!/\.(txt|docx|epub|html|htm|pdf)$/i.test(uploadFile.name)) {
-            showToast('Unsupported file format. Please upload a .txt, .docx, .epub, .html, or .pdf file.', 'error');
+        if (!/\.(txt|epub|html|htm|pdf)$/i.test(uploadFile.name)) {
+            showToast('Unsupported file format. Please upload a .txt, .epub, .html, or .pdf file.', 'error');
             return;
         }
 

@@ -2,7 +2,7 @@
 /**
  * Novel Manager — Importer Engine
  *
- * 小说与章节文档解析（TXT / DOCX）、两阶段预览微调与断点续传批量导入引擎。
+ * 小说与章节文档解析（TXT / EPUB / HTML / PDF）、两阶段预览微调与断点续传批量导入引擎。
  *
  * @package WP_Genius
  * @subpackage Modules/NovelManager
@@ -244,9 +244,9 @@ class W2P_Novel_Importer {
 		$filename = sanitize_file_name( $file_array['name'] );
 		$ext      = strtolower( pathinfo( $filename, PATHINFO_EXTENSION ) );
 
-		$allowed_exts = array( 'txt', 'docx', 'epub', 'html', 'htm', 'pdf' );
+		$allowed_exts = array( 'txt', 'epub', 'html', 'htm', 'pdf' );
 		if ( ! in_array( $ext, $allowed_exts, true ) ) {
-			return new WP_Error( 'invalid_format', __( 'Unsupported file format. Please upload a .txt, .docx, .epub, .html, or .pdf file.', 'wp-genius' ) );
+			return new WP_Error( 'invalid_format', __( 'Unsupported file format. Please upload a .txt, .epub, .html, or .pdf file.', 'wp-genius' ) );
 		}
 
 		$temp_dir    = self::get_temp_dir();
@@ -261,9 +261,6 @@ class W2P_Novel_Importer {
 		switch ( $ext ) {
 			case 'txt':
 				$result = $this->parse_txt_file( $target_file, $filename );
-				break;
-			case 'docx':
-				$result = $this->parse_docx_file( $target_file, $filename );
 				break;
 			case 'epub':
 				$result = $this->parse_epub_file( $target_file, $filename );
@@ -290,7 +287,7 @@ class W2P_Novel_Importer {
 		$json_file         = $temp_dir . '/task_' . $task_id . '.json';
 		file_put_contents( $json_file, wp_json_encode( $result ) );
 
-		// 原始 txt/docx 可保留或清理
+		// 清理已解析的原始上传文件
 		@unlink( $target_file );
 
 		return $result;
@@ -816,111 +813,6 @@ class W2P_Novel_Importer {
 				$this->extract_dom_text_lines( $child, $lines );
 			}
 		}
-	}
-
-	/**
-	 * 解析 DOCX 文件
-	 *
-	 * @param string $file_path 临时文件绝对路径
-	 * @param string $raw_filename 原始文件名
-	 * @return array|WP_Error
-	 */
-	public function parse_docx_file( $file_path, $raw_filename ) {
-		$autoload = dirname( __DIR__ ) . '/library/vendor/autoload.php';
-		if ( file_exists( $autoload ) ) {
-			require_once $autoload;
-		}
-
-		if ( ! class_exists( '\PhpOffice\PhpWord\IOFactory' ) ) {
-			return new WP_Error( 'missing_phpword', __( 'PHPWord library is not available for parsing DOCX.', 'wp-genius' ) );
-		}
-
-		try {
-			$phpWord = \PhpOffice\PhpWord\IOFactory::createReader( 'Word2007' )->load( $file_path );
-		} catch ( Exception $e ) {
-			/* translators: %s: error message details */
-			return new WP_Error( 'docx_error', sprintf( __( 'Error reading DOCX file: %s', 'wp-genius' ), $e->getMessage() ) );
-		}
-
-		$novel_title = pathinfo( $raw_filename, PATHINFO_FILENAME );
-		$novel_title = trim( $novel_title );
-
-		$chapters        = array();
-		$current_vol     = '正文';
-		$current_vol_idx = 1;
-		$current_chapter = null;
-		$current_content = array();
-		$chap_counter    = 1;
-		$novel_intro     = '';
-		$novel_author    = '';
-
-		foreach ( $phpWord->getSections() as $section ) {
-			foreach ( $section->getElements() as $element ) {
-				$element_class = get_class( $element );
-				$text          = '';
-
-				if ( $element_class === 'PhpOffice\PhpWord\Element\TextRun' ) {
-					foreach ( $element->getElements() as $child ) {
-						if ( get_class( $child ) === 'PhpOffice\PhpWord\Element\Text' ) {
-							$is_bold = $child->getFontStyle() && $child->getFontStyle()->isBold();
-							$text   .= $is_bold ? '<strong>' . esc_html( $child->getText() ) . '</strong>' : esc_html( $child->getText() );
-						}
-					}
-					$style_name = $element->getParagraphStyle() ? $element->getParagraphStyle()->getStyleName() : '';
-				} elseif ( $element_class === 'PhpOffice\PhpWord\Element\Title' || $element_class === 'PhpOffice\PhpWord\Element\Heading' ) {
-					$text       = method_exists( $element, 'getText' ) ? (string) $element->getText() : '';
-					$style_name = 'Heading';
-				} elseif ( method_exists( $element, 'getText' ) ) {
-					$text       = (string) $element->getText();
-					$style_name = '';
-				} else {
-					continue;
-				}
-
-				$clean_text = W2P_Novel_Helper::clean_line( wp_strip_all_tags( $text ) );
-				if ( $clean_text === '' ) {
-					continue;
-				}
-
-				$is_heading = in_array( (string) $style_name, array( '1', '2', '3', 'Heading', 'Heading 1', 'Heading 2', 'Heading 3', '标题 1', '标题 2', '标题 3' ), true )
-					|| W2P_Novel_Helper::is_chapter_heading( $clean_text );
-
-				$vol_info = W2P_Novel_Helper::extract_volume( $clean_text );
-				if ( $vol_info ) {
-					$current_vol     = $vol_info['vol_name'];
-					$current_vol_idx = $vol_info['vol_idx'];
-					if ( ! empty( $vol_info['has_sub_chapter'] ) && ! empty( $vol_info['sub_chapter_line'] ) ) {
-						$clean_text = $vol_info['sub_chapter_line'];
-						$is_heading = true;
-					} else {
-						continue;
-					}
-				}
-
-				if ( $is_heading ) {
-					$this->flush_current_chapter( $chapters, $current_chapter, $current_content, $novel_intro, $novel_author, $raw_filename, $novel_title );
-					$this->open_chapter( $chapters, $current_chapter, $current_vol, $current_vol_idx, $chap_counter, $clean_text, $vol_info );
-				} else {
-					$current_content[] = $text;
-				}
-			}
-		}
-
-		// 保存最后一章
-		$this->flush_current_chapter( $chapters, $current_chapter, $current_content, $novel_intro, $novel_author, $raw_filename, $novel_title );
-
-		// 若作者仍未提取到，兜底通过文件名尝试识别
-		if ( empty( $novel_author ) ) {
-			$fn_extracted = W2P_Novel_Helper::extract_author_and_intro( array(), $raw_filename );
-			if ( ! empty( $fn_extracted['author'] ) ) {
-				$novel_author = $fn_extracted['author'];
-			}
-			if ( ! empty( $fn_extracted['title'] ) && $novel_title === pathinfo( $raw_filename, PATHINFO_FILENAME ) ) {
-				$novel_title = $fn_extracted['title'];
-			}
-		}
-
-		return $this->finalize_result( $chapters, $novel_intro, $novel_title, $novel_author );
 	}
 
 	/**
