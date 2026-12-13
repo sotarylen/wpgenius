@@ -65,22 +65,17 @@ class W2P_AI_Prompt_Engine {
 	public function get_prompts( string $type = '' ): array {
 		global $wpdb;
 
-		$where      = '';
-		$query_args = array();
 		if ( ! empty( $type ) ) {
-			$where        = ' WHERE type = %s';
-			$query_args[] = $type;
+			$results = $wpdb->get_results(
+				$wpdb->prepare( "SELECT * FROM {$wpdb->prefix}w2p_ai_prompts WHERE type = %s ORDER BY name ASC", $type ),
+				ARRAY_A
+			);
+		} else {
+			$results = $wpdb->get_results(
+				"SELECT * FROM {$wpdb->prefix}w2p_ai_prompts ORDER BY name ASC",
+				ARRAY_A
+			);
 		}
-
-		$results = $wpdb->get_results(
-			// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders -- Dynamic WHERE fragment values are passed through prepare placeholders (runtime placeholders match arguments).
-			$wpdb->prepare(
-				"SELECT * FROM {$wpdb->prefix}w2p_ai_prompts {$where} ORDER BY name ASC",
-				$query_args
-			),
-			// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-			ARRAY_A
-		);
 
 		foreach ( $results as &$result ) {
 			if ( ! empty( $result['variables'] ) ) {
