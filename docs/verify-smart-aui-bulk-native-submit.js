@@ -7,9 +7,7 @@
  *
  * 断言：逻辑坏了会变红。
  *
- * 运行：
- *   NODE_PATH=/Users/sotary/.workbuddy/binaries/node/workspace/node_modules \
- *   /Users/sotary/.workbuddy/binaries/node/versions/22.22.2-3/bin/node docs/verify-smart-aui-bulk-native-submit.js
+ * 运行：npm ci 后执行 npm test。
  */
 
 'use strict';
@@ -19,7 +17,7 @@ const path = require('path');
 const { JSDOM } = require('jsdom');
 
 const ROOT = path.resolve(__dirname, '..');
-const JQUERY = '/Users/sotary/.workbuddy/binaries/node/workspace/node_modules/jquery/dist/jquery.js';
+const JQUERY = require.resolve('jquery');
 const PLUGIN_JS = path.join(ROOT, 'includes/modules/smart-aui/assets/js/smart-aui-ui.js');
 
 /**

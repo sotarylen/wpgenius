@@ -4,7 +4,7 @@
   "description": "A powerful WordPress content management and site optimization toolkit plugin.",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node docs/verify-smart-aui-bulk-native-submit.js && node docs/verify-lightbox-fit-toggle.js"
   },
   "repository": {
     "type": "git",
@@ -20,5 +20,9 @@
   "homepage": "https://github.com/sotarylen/wpgenius#readme",
   "dependencies": {
     "playwright": "^1.61.0"
+  },
+  "devDependencies": {
+    "jquery": "4.0.0",
+    "jsdom": "30.0.1"
   }
 }
