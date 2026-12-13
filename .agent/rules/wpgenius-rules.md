@@ -67,7 +67,7 @@ trigger: always_on
   - `templates/` / `views/`: HTML 结构 / 视图文件。
 - **命名规范**：全局函数/类/CSS 类必须以 `w2p_` 或 `wpg_` 开头。
 - **测试环境**：
-  - URL: `https://web.sotarylen.com/wp-admin` (sotary / rainman)
+  - URL: `https://web.sotarylen.com/wp-admin`；使用已授权的本地测试账户，凭据从密码管理器获取，不写入仓库。
   - CLI: `docker exec -it php_wp sh 'cd web && wp <command>'`
 - **部署环境（调试前必读）**：
   - WordPress 部署在本机 **OrbStack 的 LNMP 容器**中；编排文件位于 `/Users/sotary/dev.localized/lnmp`（容器定义/端口/挂载都在此查看）。
