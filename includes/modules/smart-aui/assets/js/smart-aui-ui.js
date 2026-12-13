@@ -1062,16 +1062,11 @@
                 }
             }
 
-            var migrateAlbums = this.settings && (this.settings.migrate_albums === true || this.settings.migrate_albums === '1' || this.settings.migrate_albums === 1);
-
             while ((match = imageRegex.exec(content)) !== null) {
                 var src = match[1];
                 if (src.indexOf('data:') === 0) continue;
 
-                var isAlbumsPath = src.indexOf('/wp-content/uploads/albums/') !== -1;
-                if (!(migrateAlbums && isAlbumsPath)) {
-                    if (src.indexOf(siteUrl) === 0 || src.indexOf('/wp-content/') === 0) continue;
-                }
+                if (src.indexOf(siteUrl) === 0 || src.indexOf('/wp-content/') === 0) continue;
 
                 // Check exclusions
                 var isExcluded = false;
@@ -1104,8 +1099,6 @@
                 baseUrl = this.settings.base_url.replace(/\/$/, ''); // Remove trailing slash
             }
 
-            var migrateAlbums = this.settings && (this.settings.migrate_albums === true || this.settings.migrate_albums === '1' || this.settings.migrate_albums === 1);
-
             while ((match = imageRegex.exec(content)) !== null) {
                 var imgTag = match[0];
 
@@ -1113,11 +1106,6 @@
                 var srcMatch = imgTag.match(/src=["']([^"']+)["']/i);
                 if (!srcMatch) continue;
                 var src = srcMatch[1];
-
-                // If migrating albums, do not treat albums images as existing local images needing ID lookup
-                if (migrateAlbums && src.indexOf('/wp-content/uploads/albums/') !== -1) {
-                    continue;
-                }
 
                 // Check if it's a local image
                 var isLocal = src.indexOf(siteUrl) === 0 ||

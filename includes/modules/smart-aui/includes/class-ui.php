@@ -100,7 +100,6 @@ class W2P_SmartAUI_UI {
 			'auto_set_featured'           => isset( $global_settings['smart_aui_auto_set_featured_image'] ) ? (bool) $global_settings['smart_aui_auto_set_featured_image'] : true,
 			'image_name_pattern'          => ! empty( $global_settings['smart_aui_image_name_pattern'] ) ? $global_settings['smart_aui_image_name_pattern'] : '%filename%',
 			'alt_text_pattern'            => ! empty( $global_settings['smart_aui_alt_text_pattern'] ) ? $global_settings['smart_aui_alt_text_pattern'] : '%image_alt%',
-			'migrate_albums'              => isset( $global_settings['smart_aui_migrate_albums'] ) ? (bool) $global_settings['smart_aui_migrate_albums'] : false,
 		);
 
 		// Cache-bust: use file mtime so JS edits (e.g. batch local-image ID update) are picked up immediately.

@@ -124,13 +124,6 @@ return array(
 							'label'   => __( 'Add an "External Media Filter" button next to "Search Posts" on edit.php to filter posts containing external images.', 'wp-genius' ),
 							'default' => true,
 						),
-						array(
-							'id'      => 'smart_aui_migrate_albums',
-							'type'    => 'switcher',
-							'title'   => __( 'Migrate Albums Directory Images', 'wp-genius' ),
-							'label'   => __( 'Temporary Migration Mode: Treat local images under /wp-content/uploads/albums/ as external to import them into Media Library and delete original files after import. Disable when migration is completed.', 'wp-genius' ),
-							'default' => false,
-						),
 
 						// === Performance & Advanced ===
 						array(

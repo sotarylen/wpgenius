@@ -201,14 +201,12 @@ class W2P_SmartAUI_Ajax {
 			'post_status'  => $post->post_status,
 		);
 
-		// Skip local images directly (unless migrating albums)
-		$settings       = \SmartAutoUploadImages\Plugin::get_settings();
-		$base_url       = ! empty( $settings['base_url'] ) ? $settings['base_url'] : site_url();
-		$site_url       = site_url();
-		$migrate_albums = ! empty( $settings['migrate_albums'] );
-		$is_albums_path = ( strpos( $image_url, '/wp-content/uploads/albums/' ) !== false );
+		// Skip local images directly.
+		$settings = \SmartAutoUploadImages\Plugin::get_settings();
+		$base_url = ! empty( $settings['base_url'] ) ? $settings['base_url'] : site_url();
+		$site_url = site_url();
 
-		if ( ( strpos( $image_url, $base_url ) === 0 || strpos( $image_url, $site_url ) === 0 ) && ! ( $migrate_albums && $is_albums_path ) ) {
+		if ( strpos( $image_url, $base_url ) === 0 || strpos( $image_url, $site_url ) === 0 ) {
 			// If it is a local image, try to find its ID
 			$attachment_id = $this->processor->get_attachment_id_from_url( $image_url );
 

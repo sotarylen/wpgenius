@@ -173,14 +173,6 @@ class W2P_SmartAUIModule extends W2P_Abstract_Module {
 			require_once __DIR__ . '/includes/class-media-orphan-bind.php';
 			new W2P_SmartAUI_Media_Orphan_Bind();
 		}
-
-		// Feature 4: Albums migration WP-CLI command.
-		if ( defined( 'WP_CLI' ) && WP_CLI ) {
-			require_once __DIR__ . '/includes/class-albums-migration-cli.php';
-			$cli_instance = new W2P_SmartAUI_Albums_Migration_CLI();
-			WP_CLI::add_command( 'smart-aui migrate-albums', array( $cli_instance, 'migrate_albums' ) );
-			WP_CLI::add_command( 'smart-aui', 'W2P_SmartAUI_Albums_Migration_CLI' );
-		}
 	}
 
 	/**
