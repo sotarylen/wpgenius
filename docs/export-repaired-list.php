@@ -6,9 +6,13 @@
  * 不靠 ID 硬编码，避免漏掉/多算。
  */
 
+if ( ! defined( 'WP_CLI' ) || ! WP_CLI ) {
+	return;
+}
+
 global $wpdb;
 
-$out = '/var/www/html/web/wp-content/plugins/wpgenius/docs/album-repaired-2026-10-18.csv';
+$out = __DIR__ . '/album-repaired-2026-10-18.csv';
 $fh  = fopen( $out, 'w' );
 
 fwrite( $fh, "\xEF\xBB\xBF" );
@@ -43,7 +47,7 @@ $cover_ok = 0;
 $cover_no = 0;
 
 foreach ( (array) $rows as $row ) {
-	$id = (int) $row->ID;
+	$album_id = (int) $row->ID;
 
 	$studio = (string) $wpdb->get_var(
 		$wpdb->prepare(
@@ -51,51 +55,51 @@ foreach ( (array) $rows as $row ) {
 			 INNER JOIN {$wpdb->term_taxonomy} tx ON tx.term_taxonomy_id = tr.term_taxonomy_id AND tx.taxonomy = 'photostudio'
 			 INNER JOIN {$wpdb->terms} t ON t.term_id = tx.term_id
 			 WHERE tr.object_id = %d LIMIT 1",
-			$id
+			$album_id
 		)
 	);
 
 	$imgs = (int) $wpdb->get_var(
 		$wpdb->prepare(
 			"SELECT (LENGTH(post_content) - LENGTH(REPLACE(post_content, '<img', ''))) / 4 FROM {$wpdb->posts} WHERE ID = %d",
-			$id
+			$album_id
 		)
 	);
 
 	$atts = (int) $wpdb->get_var(
 		$wpdb->prepare(
 			"SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_parent = %d AND post_type = 'attachment'",
-			$id
+			$album_id
 		)
 	);
 
 	$first = (int) $wpdb->get_var(
 		$wpdb->prepare(
 			"SELECT ID FROM {$wpdb->posts} WHERE post_parent = %d AND post_type = 'attachment' ORDER BY menu_order ASC, ID ASC LIMIT 1",
-			$id
+			$album_id
 		)
 	);
 
-	$cover = (int) get_post_thumbnail_id( $id );
+	$cover = (int) get_post_thumbnail_id( $album_id );
 	$ok    = ( $cover === $first );
 
 	$ok ? ++$cover_ok : ++$cover_no;
 
 	$data[] = array(
-		$id,
+		$album_id,
 		$studio,
-		(string) get_post_meta( $id, 'album-numb', true ),
-		(string) get_post_meta( $id, 'album-pub', true ),
+		(string) get_post_meta( $album_id, 'album-numb', true ),
+		(string) get_post_meta( $album_id, 'album-pub', true ),
 		(string) $row->post_title,
 		$imgs,
 		$atts,
 		$cover,
 		$first,
 		$ok ? 'yes' : 'no',
-		(string) get_post_meta( $id, W2P_Album_Importer::META_STATE, true ),
+		(string) get_post_meta( $album_id, W2P_Album_Importer::META_STATE, true ),
 		(string) $row->post_modified,
-		get_permalink( $id ),
-		admin_url( 'post.php?post=' . $id . '&action=edit' ),
+		get_permalink( $album_id ),
+		admin_url( 'post.php?post=' . $album_id . '&action=edit' ),
 	);
 }
 
@@ -123,8 +127,8 @@ foreach ( $data as $row ) {
 
 fclose( $fh );
 
-echo '共 ' . count( $data ) . " 篇写入: {$out}\n";
-echo "封面已对齐（= 首图）: {$cover_ok} 篇   封面仍是旧首图: {$cover_no} 篇\n\n";
+WP_CLI::log( '共 ' . count( $data ) . " 篇写入: {$out}" );
+WP_CLI::log( "封面已对齐（= 首图）: {$cover_ok} 篇   封面仍是旧首图: {$cover_no} 篇\n" );
 
 echo "封面需要调整的:\n";
 foreach ( $data as $row ) {
@@ -132,12 +136,14 @@ foreach ( $data as $row ) {
 		continue;
 	}
 
-	printf(
-		"  #%-8d %-16s 封面 %-8d 应为 %-8d  %s\n",
-		$row[0],
-		$row[1],
-		$row[7],
-		$row[8],
-		mb_substr( $row[4], 0, 40 )
+	WP_CLI::log(
+		sprintf(
+			'  #%-8d %-16s 封面 %-8d 应为 %-8d  %s',
+			$row[0],
+			$row[1],
+			$row[7],
+			$row[8],
+			mb_substr( $row[4], 0, 40 )
+		)
 	);
 }

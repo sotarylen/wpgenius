@@ -9,12 +9,16 @@
  * 这一列决定「能不能就地补」——能补的走重新扫描导入，不能补的只能重新抓取。
  */
 
+if ( ! defined( 'WP_CLI' ) || ! WP_CLI ) {
+	return;
+}
+
 global $wpdb;
 
 $result = W2P_Album_Auditor::audit( false );
 $items  = $result['files'];
 
-$out = '/var/www/html/web/wp-content/plugins/wpgenius/docs/album-missing-images-2026-10-19.csv';
+$out = __DIR__ . '/album-missing-images-2026-10-19.csv';
 $fh  = fopen( $out, 'w' );
 
 // UTF-8 BOM：Excel 直接双击打开不会把中文显示成乱码。
@@ -23,12 +27,12 @@ fwrite( $fh, "\xEF\xBB\xBF" );
 $header = array( 'post_id', 'studio', 'album_number', 'release_date', 'title', 'expected', 'attachments', 'missing', 'reason', 'state', 'source_available', 'source_path', 'edit_url' );
 
 $rows        = array();
-$by_studio  = array();
-$available  = 0;
+$by_studio   = array();
+$available   = 0;
 $unavailable = 0;
 
 foreach ( $items as $item ) {
-	$id = (int) $item['id'];
+	$album_id = (int) $item['id'];
 
 	$studio = (string) $wpdb->get_var(
 		$wpdb->prepare(
@@ -36,18 +40,18 @@ foreach ( $items as $item ) {
 			 INNER JOIN {$wpdb->term_taxonomy} tx ON tx.term_taxonomy_id = tr.term_taxonomy_id AND tx.taxonomy = 'photostudio'
 			 INNER JOIN {$wpdb->terms} t ON t.term_id = tx.term_id
 			 WHERE tr.object_id = %d LIMIT 1",
-			$id
+			$album_id
 		)
 	);
 
-	$number = (string) get_post_meta( $id, 'album-numb', true );
-	$date   = (string) get_post_meta( $id, 'album-pub', true );
-	$state  = (string) get_post_meta( $id, W2P_Album_Importer::META_STATE, true );
+	$number = (string) get_post_meta( $album_id, 'album-numb', true );
+	$date   = (string) get_post_meta( $album_id, 'album-pub', true );
+	$state  = (string) get_post_meta( $album_id, W2P_Album_Importer::META_STATE, true );
 
 	// 源目录可能已在 _已导入/ 下，两个位置都试。
 	$candidates = array(
-		(string) get_post_meta( $id, W2P_Album_Importer::META_SRC_DIR, true ),
-		(string) get_post_meta( $id, W2P_Album_Importer::META_SRC_MOVED, true ),
+		(string) get_post_meta( $album_id, W2P_Album_Importer::META_SRC_DIR, true ),
+		(string) get_post_meta( $album_id, W2P_Album_Importer::META_SRC_MOVED, true ),
 	);
 
 	$src_path = '';
@@ -69,7 +73,7 @@ foreach ( $items as $item ) {
 	$reason  = 0 === (int) $item['atts'] ? 'no attachment at all' : 'source images never imported';
 
 	$rows[] = array(
-		$id,
+		$album_id,
 		$studio,
 		$number,
 		$date,
@@ -81,7 +85,7 @@ foreach ( $items as $item ) {
 		$state,
 		'' !== $src_path ? 'yes' : 'no',
 		$src_path,
-		admin_url( 'post.php?post=' . $id . '&action=edit' ),
+		admin_url( 'post.php?post=' . $album_id . '&action=edit' ),
 	);
 
 	$key = '' !== $studio ? $studio : '(no studio)';
@@ -114,12 +118,12 @@ foreach ( $rows as $row ) {
 
 fclose( $fh );
 
-echo '共 ' . count( $items ) . " 篇写入: {$out}\n";
-echo "源目录还能找到: {$available} 篇（可重新扫描导入补）  找不到: {$unavailable} 篇（只能重新抓取）\n\n";
+WP_CLI::log( '共 ' . count( $items ) . " 篇写入: {$out}" );
+WP_CLI::log( "源目录还能找到: {$available} 篇（可重新扫描导入补）  找不到: {$unavailable} 篇（只能重新抓取）\n" );
 echo "按工作室汇总（篇数 / 缺失张数）:\n";
 
 arsort( $by_studio );
 
 foreach ( $by_studio as $studio => $row ) {
-	printf( "  %-22s %3d 篇   %5d 张\n", $studio, $row[0], $row[1] );
+	WP_CLI::log( sprintf( '  %-22s %3d 篇   %5d 张', $studio, $row[0], $row[1] ) );
 }

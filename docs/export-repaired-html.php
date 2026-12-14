@@ -6,6 +6,10 @@
  * 只读，不改任何数据。
  */
 
+if ( ! defined( 'WP_CLI' ) || ! WP_CLI ) {
+	return;
+}
+
 global $wpdb;
 
 $rows = $wpdb->get_results(
@@ -19,7 +23,7 @@ $rows = $wpdb->get_results(
 $items = array();
 
 foreach ( (array) $rows as $row ) {
-	$id = (int) $row->ID;
+	$album_id = (int) $row->ID;
 
 	$studio = (string) $wpdb->get_var(
 		$wpdb->prepare(
@@ -27,35 +31,35 @@ foreach ( (array) $rows as $row ) {
 			 INNER JOIN {$wpdb->term_taxonomy} tx ON tx.term_taxonomy_id = tr.term_taxonomy_id AND tx.taxonomy = 'photostudio'
 			 INNER JOIN {$wpdb->terms} t ON t.term_id = tx.term_id
 			 WHERE tr.object_id = %d LIMIT 1",
-			$id
+			$album_id
 		)
 	);
 
 	$imgs = (int) $wpdb->get_var(
 		$wpdb->prepare(
 			"SELECT (LENGTH(post_content) - LENGTH(REPLACE(post_content, '<img', ''))) / 4 FROM {$wpdb->posts} WHERE ID = %d",
-			$id
+			$album_id
 		)
 	);
 
 	$atts = (int) $wpdb->get_var(
 		$wpdb->prepare(
 			"SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_parent = %d AND post_type = 'attachment'",
-			$id
+			$album_id
 		)
 	);
 
 	$first = (int) $wpdb->get_var(
 		$wpdb->prepare(
 			"SELECT ID FROM {$wpdb->posts} WHERE post_parent = %d AND post_type = 'attachment' ORDER BY menu_order ASC, ID ASC LIMIT 1",
-			$id
+			$album_id
 		)
 	);
 
-	$cover = (int) get_post_thumbnail_id( $id );
+	$cover = (int) get_post_thumbnail_id( $album_id );
 
 	$items[] = array(
-		'id'        => $id,
+		'id'        => $album_id,
 		'title'     => (string) $row->post_title,
 		'studio'    => $studio,
 		'imgs'      => $imgs,
@@ -65,8 +69,8 @@ foreach ( (array) $rows as $row ) {
 		'ok'        => ( $cover === $first ),
 		'cover_img' => $cover ? (string) wp_get_attachment_image_url( $cover, 'thumbnail' ) : '',
 		'first_img' => $first ? (string) wp_get_attachment_image_url( $first, 'thumbnail' ) : '',
-		'front'     => get_permalink( $id ),
-		'edit'      => admin_url( 'post.php?post=' . $id . '&action=edit' ),
+		'front'     => get_permalink( $album_id ),
+		'edit'      => admin_url( 'post.php?post=' . $album_id . '&action=edit' ),
 	);
 }
 
@@ -81,7 +85,14 @@ usort(
 	}
 );
 
-$need = count( array_filter( $items, static function ( $i ) { return ! $i['ok']; } ) );
+$need = count(
+	array_filter(
+		$items,
+		static function ( $item ) {
+			return ! $item['ok'];
+		}
+	)
+);
 
 ob_start();
 ?>
@@ -162,8 +173,8 @@ ob_start();
 <?php
 $html = ob_get_clean();
 
-$path = '/var/www/html/web/wp-content/plugins/wpgenius/docs/album-repaired-2026-10-18.html';
-file_put_contents( $path, $html );
+$report_path = __DIR__ . '/album-repaired-2026-10-18.html';
+file_put_contents( $report_path, $html );
 
-echo '共 ' . count( $items ) . " 篇，封面需调整 {$need} 篇\n";
-echo "已写入: {$path}\n";
+WP_CLI::log( '共 ' . count( $items ) . " 篇，封面需调整 {$need} 篇" );
+WP_CLI::log( "已写入: {$report_path}" );

@@ -15,6 +15,10 @@
  * @package WP_Genius
  */
 
+if ( ! defined( 'WP_CLI' ) || ! WP_CLI ) {
+	return;
+}
+
 $GLOBALS['w2p_fail'] = 0;
 $GLOBALS['w2p_pass'] = 0;
 
@@ -28,12 +32,12 @@ $GLOBALS['w2p_pass'] = 0;
 function w2p_check( $name, $cond, $detail = '' ) {
 	if ( $cond ) {
 		++$GLOBALS['w2p_pass'];
-		echo "PASS  {$name}\n";
+		WP_CLI::log( "PASS  {$name}" );
 		return;
 	}
 
 	++$GLOBALS['w2p_fail'];
-	echo "FAIL  {$name}" . ( '' !== $detail ? "  ({$detail})" : '' ) . "\n";
+	WP_CLI::log( "FAIL  {$name}" . ( '' !== $detail ? "  ({$detail})" : '' ) );
 }
 
 /**
@@ -202,7 +206,7 @@ $dir1 = w2p_make_dir( '_w2p_verify_ok', 12 );
 $id1  = w2p_make_album( $dir1 );
 
 if ( is_wp_error( $id1 ) ) {
-	echo 'CREATE ERROR: ' . $id1->get_error_message() . "\n";
+	WP_CLI::log( 'CREATE ERROR: ' . $id1->get_error_message() );
 	return;
 }
 
@@ -238,7 +242,7 @@ $dir3 = w2p_make_dir( '_w2p_verify_gate', 6 );
 $id3  = w2p_make_album( $dir3 );
 
 if ( is_wp_error( $id3 ) ) {
-	echo 'CREATE ERROR: ' . $id3->get_error_message() . "\n";
+	WP_CLI::log( 'CREATE ERROR: ' . $id3->get_error_message() );
 	return;
 }
 
@@ -278,7 +282,7 @@ $dir4 = w2p_make_dir( '_w2p_verify_fail', 4 );
 $id4  = w2p_make_album( $dir4 );
 
 if ( is_wp_error( $id4 ) ) {
-	echo 'CREATE ERROR: ' . $id4->get_error_message() . "\n";
+	WP_CLI::log( 'CREATE ERROR: ' . $id4->get_error_message() );
 	return;
 }
 
@@ -310,10 +314,10 @@ w2p_cleanup( $id1, $dir1 );
 w2p_cleanup( $id3, $dir3 );
 w2p_cleanup( $id4, $dir4 );
 
-echo "剩余测试目录: " . ( is_dir( $dir1 ) || is_dir( $dir3 ) || is_dir( $dir4 ) ? '有' : '无' ) . "\n";
+WP_CLI::log( '剩余测试目录: ' . ( is_dir( $dir1 ) || is_dir( $dir3 ) || is_dir( $dir4 ) ? '有' : '无' ) );
 
 echo "\n----------------------------------------\n";
-printf( "PASS %d / FAIL %d\n", $GLOBALS['w2p_pass'], $GLOBALS['w2p_fail'] );
+WP_CLI::log( sprintf( 'PASS %d / FAIL %d', $GLOBALS['w2p_pass'], $GLOBALS['w2p_fail'] ) );
 
 if ( $GLOBALS['w2p_fail'] > 0 ) {
 	WP_CLI::error( 'Self-check failed.' );
