@@ -976,18 +976,28 @@ class W2P_Album_Renamer {
 			}
 		}
 
+		$backup_error = '';
 		if ( empty( $remaining ) ) {
 			delete_option( self::BACKUP_OPTION );
+			$after = get_option( self::BACKUP_OPTION );
+			if ( is_array( $after ) && ! empty( $after['titles'] ) ) {
+				$backup_error = __( 'Restored titles, but the backup snapshot could not be cleared.', 'wp-genius' );
+			}
 		} else {
 			$state['titles'] = $remaining;
 			$state['time']   = current_time( 'mysql' );
 			update_option( self::BACKUP_OPTION, $state, false );
+			$after = get_option( self::BACKUP_OPTION );
+			if ( ! is_array( $after ) || ! isset( $after['titles'] ) || $after['titles'] !== $remaining ) {
+				$backup_error = __( 'Restored some titles, but the remaining backup snapshot could not be saved.', 'wp-genius' );
+			}
 		}
 
-		$result['restored'] = $result['updated'];
-		$result['failed']   = count( $remaining );
-		$result['missing']  = $missing;
-		$result['time']     = isset( $state['time'] ) ? $state['time'] : '';
+		$result['restored']     = $result['updated'];
+		$result['failed']       = count( $remaining );
+		$result['missing']      = $missing;
+		$result['time']         = isset( $state['time'] ) ? $state['time'] : '';
+		$result['backup_error'] = $backup_error;
 
 		return $result;
 	}

@@ -1058,12 +1058,16 @@ class W2P_Album_Importer {
 			// 不写的话这条分支会「早退」，用户在列表里改的东西被静默丢弃。
 			$title = isset( $payload['title'] ) ? sanitize_text_field( (string) $payload['title'] ) : '';
 			if ( '' !== $title && $title !== get_the_title( $exist ) ) {
-				wp_update_post(
+				$updated = wp_update_post(
 					array(
 						'ID'         => $exist,
-						'post_title' => $title,
-					)
+						'post_title' => wp_slash( $title ),
+					),
+					true
 				);
+				if ( is_wp_error( $updated ) ) {
+					return $updated;
+				}
 			}
 
 			self::apply_album_acf_fields( $exist, $payload );
@@ -1104,7 +1108,7 @@ class W2P_Album_Importer {
 			array(
 				'post_type'   => 'albums',
 				'post_status' => 'publish',
-				'post_title'  => $title,
+				'post_title'  => wp_slash( $title ),
 				'post_author' => $author_id ? (int) $author_id : get_current_user_id(),
 			),
 			true

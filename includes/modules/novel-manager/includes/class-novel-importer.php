@@ -1021,30 +1021,33 @@ class W2P_Novel_Importer {
 		if ( $existing_id > 0 && get_post_type( $existing_id ) === 'novel' ) {
 			$novel_id = $existing_id;
 
+			// 如果前端显式提供了标题或简介，才更新小说主体文章（先更新成功，再清空旧章节）
+			$update_args = array( 'ID' => $novel_id );
+			if ( ! empty( $title ) && $title !== get_the_title( $novel_id ) ) {
+				$update_args['post_title'] = wp_slash( $title );
+			}
+			if ( ! empty( $intro ) ) {
+				$update_args['post_excerpt'] = wp_slash( $intro );
+				$update_args['post_content'] = wp_slash( $intro );
+			}
+			if ( count( $update_args ) > 1 ) {
+				$updated = wp_update_post( $update_args, true );
+				if ( is_wp_error( $updated ) ) {
+					return $updated;
+				}
+			}
+
 			// 如果指定清空重导策略，执行安全彻底清空旧章节
 			if ( 'truncate' === $import_strategy ) {
 				self::truncate_novel_chapters( $novel_id );
-			}
-
-			// 如果前端显式提供了标题或简介，才更新小说主体文章
-			$update_args = array( 'ID' => $novel_id );
-			if ( ! empty( $title ) && $title !== get_the_title( $novel_id ) ) {
-				$update_args['post_title'] = $title;
-			}
-			if ( ! empty( $intro ) ) {
-				$update_args['post_excerpt'] = $intro;
-				$update_args['post_content'] = $intro;
-			}
-			if ( count( $update_args ) > 1 ) {
-				wp_update_post( $update_args );
 			}
 		} else {
 			$novel_id = wp_insert_post(
 				array(
 					'post_type'    => 'novel',
-					'post_title'   => $title,
-					'post_excerpt' => $intro,
-					'post_content' => $intro,
+					'post_title'   => wp_slash( $title ),
+					'post_excerpt' => wp_slash( $intro ),
+					'post_content' => wp_slash( $intro ),
 					'post_status'  => $post_status,
 					'post_author'  => $author,
 				),
@@ -1229,13 +1232,14 @@ class W2P_Novel_Importer {
 				$chapter_id = wp_insert_post(
 					array(
 						'post_type'    => 'chapter',
-						'post_title'   => $title,
-						'post_content' => $content,
+						'post_title'   => wp_slash( $title ),
+						'post_content' => wp_slash( $content ),
 						'post_status'  => 'publish',
 						'post_author'  => $author_id,
 						'menu_order'   => $menu_order,
 						'post_date'    => $current_time,
-					)
+					),
+					true
 				);
 
 				if ( $chapter_id && ! is_wp_error( $chapter_id ) ) {

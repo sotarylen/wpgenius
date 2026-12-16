@@ -92,7 +92,7 @@ class W2P_AutoPublish_Publisher {
 		$current_time = current_time( 'mysql' );
 		$args         = array(
 			'ID'            => $post_id,
-			'post_content'  => $post->post_content, // Use the processed content from memory
+			'post_content'  => wp_slash( $post->post_content ), // Use the processed content from memory; wp_update_post unslashes.
 			'post_status'   => 'publish',
 			'post_date'     => $current_time,
 			'post_date_gmt' => get_gmt_from_date( $current_time ),

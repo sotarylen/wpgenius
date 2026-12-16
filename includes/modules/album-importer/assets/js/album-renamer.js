@@ -702,6 +702,10 @@
 					if (res.data.failed > 0) {
 						toast(t('applyFailed'), 'error');
 					}
+					if (res.data.backup_error) {
+						toast(res.data.backup_error, 'error');
+						$('#w2p-album-rename-undo-btn').prop('disabled', true);
+					}
 
 					// 整表重载：被恢复的可能是任意一篇，包括没被勾选的那些。
 					loadPage(false);
