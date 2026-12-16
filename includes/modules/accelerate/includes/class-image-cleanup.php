@@ -54,6 +54,9 @@ class W2P_Accelerate_ImageCleanup {
 		// Handle deletion action
 		add_action( 'admin_post_w2p_delete_post_with_images', array( $this, 'cleanup_images_handle_delete_action' ) );
 
+		// Result notice after a delete (reads query args set by the handlers)
+		add_action( 'admin_notices', array( $this, 'cleanup_images_show_result_notice' ) );
+
 		// Add link to Edit Post screen
 		add_action( 'post_submitbox_start', array( $this, 'cleanup_images_add_edit_post_action' ) );
 
@@ -115,6 +118,7 @@ class W2P_Accelerate_ImageCleanup {
 		}
 
 		$deleted_images = 0;
+		$deleted_videos = 0;
 		$deleted_posts  = 0;
 
 		foreach ( $post_ids as $post_id ) {
@@ -132,6 +136,7 @@ class W2P_Accelerate_ImageCleanup {
 			if ( $result ) {
 				++$deleted_posts;
 				$deleted_images += $result['deleted_images'];
+				$deleted_videos += $result['deleted_videos'];
 			}
 		}
 
@@ -139,6 +144,7 @@ class W2P_Accelerate_ImageCleanup {
 			array(
 				'w2p_bulk_deleted_posts'  => $deleted_posts,
 				'w2p_bulk_deleted_images' => $deleted_images,
+				'w2p_bulk_deleted_videos' => $deleted_videos,
 			),
 			$redirect_to
 		);
@@ -306,6 +312,16 @@ class W2P_Accelerate_ImageCleanup {
 		if ( ! is_admin() && ( ! is_user_logged_in() || ! current_user_can( 'delete_posts' ) ) ) {
 			return;
 		}
+
+		$settings       = $this->module->get_settings();
+		$include_videos = ! empty( $settings['accelerate_delete_with_images_include_videos'] );
+
+		$img_confirm  = __( 'Are you sure you want to delete this post AND all its associated local images? This cannot be undone.', 'wp-genius' );
+		$bulk_confirm = __( 'Are you sure you want to delete the selected posts AND all their associated local images? This cannot be undone.', 'wp-genius' );
+		if ( $include_videos ) {
+			$img_confirm  = __( 'Are you sure you want to delete this post AND all its associated local images and videos? This cannot be undone.', 'wp-genius' );
+			$bulk_confirm = __( 'Are you sure you want to delete the selected posts AND all their associated local images and videos? This cannot be undone.', 'wp-genius' );
+		}
 		?>
 		<script type="text/javascript">
 		jQuery(document).ready(function($) {
@@ -320,7 +336,7 @@ class W2P_Accelerate_ImageCleanup {
 				if (!href || href === '#' || href === '') return;
 
 				
-				var confirmMsg = '<?php echo esc_js( __( 'Are you sure you want to delete this post AND all its associated local images? This cannot be undone.', 'wp-genius' ) ); ?>';
+				var confirmMsg = '<?php echo esc_js( $img_confirm ); ?>';
 				
 				if (typeof w2p !== 'undefined' && typeof w2p.confirm === 'function') {
 					w2p.confirm(
@@ -349,7 +365,7 @@ class W2P_Accelerate_ImageCleanup {
 						return;
 					}
 
-					var message = '<?php echo esc_js( __( 'Are you sure you want to delete the selected posts AND all their associated local images? This cannot be undone.', 'wp-genius' ) ); ?>';
+					var message = '<?php echo esc_js( $bulk_confirm ); ?>';
 
 					if (typeof w2p !== 'undefined' && typeof w2p.confirm === 'function') {
 						w2p.confirm(
@@ -406,6 +422,7 @@ class W2P_Accelerate_ImageCleanup {
 			$redirect_url = add_query_arg(
 				array(
 					'w2p_deleted_images' => $result['deleted_images'],
+					'w2p_deleted_videos' => $result['deleted_videos'],
 					'w2p_deleted_post'   => $post_id,
 				),
 				$redirect_url
@@ -416,28 +433,237 @@ class W2P_Accelerate_ImageCleanup {
 		exit;
 	}
 	/**
+	 * Show an admin notice summarizing how many images/videos were deleted.
+	 *
+	 * Reads the query args set by the single/bulk delete handlers. Renders only
+	 * when our own args are present, so every other admin page stays silent.
+	 * Display-only; the nonce is already verified in the delete handlers.
+	 */
+	public function cleanup_images_show_result_notice() {
+		if ( ! is_admin() ) {
+			return;
+		}
+
+		$bulk_posts    = filter_input( INPUT_GET, 'w2p_bulk_deleted_posts', FILTER_VALIDATE_INT );
+		$bulk_images   = filter_input( INPUT_GET, 'w2p_bulk_deleted_images', FILTER_VALIDATE_INT );
+		$bulk_videos   = filter_input( INPUT_GET, 'w2p_bulk_deleted_videos', FILTER_VALIDATE_INT );
+		$single_post   = filter_input( INPUT_GET, 'w2p_deleted_post', FILTER_VALIDATE_INT );
+		$single_images = filter_input( INPUT_GET, 'w2p_deleted_images', FILTER_VALIDATE_INT );
+		$single_videos = filter_input( INPUT_GET, 'w2p_deleted_videos', FILTER_VALIDATE_INT );
+
+		$bulk_images   = false === $bulk_images ? 0 : $bulk_images;
+		$bulk_videos   = false === $bulk_videos ? 0 : $bulk_videos;
+		$single_images = false === $single_images ? 0 : $single_images;
+		$single_videos = false === $single_videos ? 0 : $single_videos;
+
+		if ( null !== $bulk_posts ) {
+			$msg = sprintf(
+				/* translators: 1: post count, 2: image count, 3: video count. */
+				__( 'Deleted %1$d post(s): %2$d image(s) and %3$d video(s) removed.', 'wp-genius' ),
+				(int) $bulk_posts,
+				(int) $bulk_images,
+				(int) $bulk_videos
+			);
+		} elseif ( null !== $single_post ) {
+			$msg = sprintf(
+				/* translators: 1: post id, 2: image count, 3: video count. */
+				__( 'Deleted post #%1$d: %2$d image(s) and %3$d video(s) removed.', 'wp-genius' ),
+				(int) $single_post,
+				(int) $single_images,
+				(int) $single_videos
+			);
+		} else {
+			return;
+		}
+
+		printf(
+			'<div class="notice notice-success is-dismissible"><p>%s</p></div>',
+			esc_html( $msg )
+		);
+	}
+	/**
 	 * Process deletion for a single post
+	 *
+	 * The post is deleted first: a failed wp_delete_post() must not leave
+	 * attachments already removed. Only after the post row is gone are its
+	 * collected attachments deleted, one by one, and only when the current
+	 * user may delete that attachment and no other post still references it.
 	 */
 	private function cleanup_images_process_single_post_deletion( $post_id ) {
-		// 1. Collect Images
-		$image_ids      = $this->cleanup_images_collect_post_images( $post_id );
-		$deleted_images = 0;
+		$settings       = $this->module->get_settings();
+		$include_videos = ! empty( $settings['accelerate_delete_with_images_include_videos'] );
 
-		// 2. Delete Images
+		// Collect candidates BEFORE the post row (and its own meta) is removed.
+		$image_ids = $this->cleanup_images_collect_post_images( $post_id );
+		$video_ids = $include_videos ? $this->cleanup_images_collect_post_videos( $post_id ) : array();
+
+		// 1. Delete Post
+		$result = wp_delete_post( $post_id, true ); // Force delete
+		if ( ! $result ) {
+			return false;
+		}
+
+		$shared = $this->cleanup_images_find_shared_attachments( array_merge( $image_ids, $video_ids ) );
+
+		$deleted_images = 0;
 		foreach ( $image_ids as $attachment_id ) {
+			if ( isset( $shared[ $attachment_id ] ) || ! current_user_can( 'delete_post', $attachment_id ) ) {
+				continue;
+			}
 			if ( wp_delete_attachment( $attachment_id, true ) ) {
 				++$deleted_images;
 			}
 		}
 
-		// 3. Delete Post
-		$result = wp_delete_post( $post_id, true ); // Force delete
-
-		if ( $result ) {
-			return array( 'deleted_images' => $deleted_images );
+		$deleted_videos = 0;
+		foreach ( $video_ids as $attachment_id ) {
+			if ( isset( $shared[ $attachment_id ] ) || ! current_user_can( 'delete_post', $attachment_id ) ) {
+				continue;
+			}
+			if ( wp_delete_attachment( $attachment_id, true ) ) {
+				++$deleted_videos;
+			}
 		}
 
-		return false;
+		return array(
+			'deleted_images' => $deleted_images,
+			'deleted_videos' => $deleted_videos,
+		);
+	}
+
+	/**
+	 * Find which candidate attachments are still referenced by another post.
+	 *
+	 * Two sources are checked:
+	 * - `_thumbnail_id` meta (shared featured images),
+	 * - post content references by `wp-image-{id}` or attachment basename.
+	 *
+	 * The content scan is intentionally conservative: a basename hit on a
+	 * different file only skips deletion (never causes an over-delete), and it
+	 * walks the non-attachment/revision/chapter posts in ID pages so there is no
+	 * silent result cap. A shared attachment is always kept.
+	 *
+	 * @param array $attachment_ids Candidate attachment IDs.
+	 * @return array<int,bool> Shared attachment IDs as keys.
+	 */
+	private function cleanup_images_find_shared_attachments( $attachment_ids ) {
+		$ids = array_values( array_unique( array_filter( array_map( 'absint', $attachment_ids ) ) ) );
+		if ( empty( $ids ) ) {
+			return array();
+		}
+
+		global $wpdb;
+		$shared = array();
+
+		// 1. Shared featured image (`_thumbnail_id`) on any non-trash/auto-draft post.
+		$placeholders = implode( ',', array_fill( 0, count( $ids ), '%s' ) );
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Placeholder list is built for the exact ID count and all values are bound in prepare().
+		$featured = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT DISTINCT pm.meta_value
+				 FROM {$wpdb->postmeta} pm
+				 INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+				 WHERE pm.meta_key = '_thumbnail_id'
+				 AND pm.meta_value IN ($placeholders)
+				 AND p.post_type NOT IN ('attachment', 'revision')",
+				array_map( 'strval', $ids )
+			)
+		);
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+		if ( null === $featured || false === $featured || ! empty( $wpdb->last_error ) ) {
+			// Cannot verify references: treat every candidate as shared (keep files).
+			foreach ( $ids as $id ) {
+				$shared[ $id ] = true;
+			}
+			return $shared;
+		}
+		foreach ( (array) $featured as $featured_id ) {
+			$shared[ absint( $featured_id ) ] = true;
+		}
+
+		$remaining = array_values( array_diff( $ids, array_keys( $shared ) ) );
+		if ( empty( $remaining ) ) {
+			return $shared;
+		}
+
+		// 2. Content references (indexed-free but scoped to non-media post types).
+		$needles = array();
+		foreach ( $remaining as $id ) {
+			$texts = array( 'wp-image-' . $id );
+			$file  = (string) get_post_meta( $id, '_wp_attached_file', true );
+			if ( '' !== $file ) {
+				$texts[] = basename( $file );
+			}
+			$needles[] = array(
+				'id'    => $id,
+				'texts' => $texts,
+			);
+		}
+
+		$conditions = array();
+		$params     = array();
+		foreach ( $needles as $needle ) {
+			foreach ( $needle['texts'] as $text ) {
+				$conditions[] = 'post_content LIKE %s';
+				$params[]     = '%' . $wpdb->esc_like( $text ) . '%';
+			}
+		}
+		if ( empty( $conditions ) ) {
+			return $shared;
+		}
+		$cond_sql         = implode( ' OR ', $conditions );
+		$total_candidates = count( $ids );
+		$shared_count     = count( $shared );
+
+		$last_id = 0;
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $cond_sql is built from LIKE placeholders above; all values are bound in prepare().
+		do {
+			$rows = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT ID, post_content
+					 FROM {$wpdb->posts}
+					 WHERE ID > %d
+					 AND post_type NOT IN ('attachment', 'revision', 'nav_menu_item', 'chapter')
+					 AND ( {$cond_sql} )
+					 ORDER BY ID ASC
+					 LIMIT 100",
+					array_merge( array( $last_id ), $params )
+				)
+			);
+			// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			if ( null === $rows || false === $rows || ! empty( $wpdb->last_error ) ) {
+				// Query failed: cannot prove exclusivity, so keep every remaining candidate.
+				foreach ( $needles as $needle ) {
+					if ( ! isset( $shared[ $needle['id'] ] ) ) {
+						$shared[ $needle['id'] ] = true;
+						++$shared_count;
+					}
+				}
+				break;
+			}
+			$row_count = count( (array) $rows );
+			foreach ( (array) $rows as $row ) {
+				$last_id = (int) $row->ID;
+				$content = (string) $row->post_content;
+				foreach ( $needles as $needle ) {
+					if ( isset( $shared[ $needle['id'] ] ) ) {
+						continue;
+					}
+					foreach ( $needle['texts'] as $text ) {
+						if ( false !== strpos( $content, $text ) ) {
+							$shared[ $needle['id'] ] = true;
+							++$shared_count;
+							break;
+						}
+					}
+				}
+				if ( $shared_count >= $total_candidates ) {
+					break;
+				}
+			}
+		} while ( 100 === $row_count && $shared_count < $total_candidates );
+
+		return $shared;
 	}
 	/**
 	 * Collect all local attachment IDs from post content and thumbnails
@@ -460,7 +686,7 @@ class W2P_Accelerate_ImageCleanup {
 		$content = $post->post_content;
 
 		// 1. Try to match by class wp-image-{id} (Most reliable)
-		if ( preg_match_all( '/class="[^"]*wp-image-(\d+)[^"]*"/', $content, $matches ) ) {
+		if ( preg_match_all( '/class=[\'"][^\'"]*wp-image-(\d+)/', $content, $matches ) ) {
 			if ( ! empty( $matches[1] ) ) {
 				foreach ( $matches[1] as $id ) {
 					$image_ids[] = absint( $id );
@@ -468,8 +694,14 @@ class W2P_Accelerate_ImageCleanup {
 			}
 		}
 
-		// 2. Scan for img src URLs for images not caught by class match (e.g. pasted directly)
-		if ( preg_match_all( '/<img[^>]+src=[\'"]([^\'"]+)[\'"]/', $content, $matches ) ) {
+		// 2. Scan every <img src> URL.
+		//
+		// Deliberately NOT skipping tags that already carry a wp-image-{id} class: that
+		// class can be stale (the attachment was deleted) and the src may point at a
+		// real attachment, in which case skipping the tag leaks the file. A URL lookup
+		// is now cheap (indexed equality in w2p_media_url_to_attachment_id), so the
+		// duplicate work is affordable and the correctness is worth more.
+		if ( preg_match_all( '/<img[^>]+src=[\'"]([^\'"]+)[\'"]/i', $content, $matches ) ) {
 			if ( ! empty( $matches[1] ) ) {
 				$site_url    = home_url();
 				$site_domain = parse_url( $site_url, PHP_URL_HOST );
@@ -482,14 +714,14 @@ class W2P_Accelerate_ImageCleanup {
 					}
 
 					// Try to resolve to ID using built-in WP function
-					$id = attachment_url_to_postid( $url );
+					$id = $this->cleanup_images_resolve_attachment_url( $url );
 
 					// If failed, try to handle scaled images (remove -150x150 suffix etc)
 					if ( ! $id ) {
 						// Simple regex to strip dimensions: file-name-100x100.jpg -> file-name.jpg
 						$clean_url = preg_replace( '/-\d+x\d+(?=\.(jpg|jpeg|png|gif|webp)$)/i', '', $url );
 						if ( $clean_url !== $url ) {
-							$id = attachment_url_to_postid( $clean_url );
+							$id = $this->cleanup_images_resolve_attachment_url( $clean_url );
 						}
 					}
 
@@ -512,5 +744,125 @@ class W2P_Accelerate_ImageCleanup {
 		}
 
 		return $valid_ids;
+	}
+
+	/**
+	 * Collect all local VIDEO attachment IDs from post content.
+	 *
+	 * Mirrors cleanup_images_collect_post_images() but targets <video>/<source>
+	 * tags, the [video] shortcode, and wp-video-{id} / id="video-{id}" hints.
+	 * Only returns attachments whose mime type starts with "video/".
+	 *
+	 * @param int $post_id Post ID.
+	 * @return array Local video attachment IDs.
+	 */
+	private function cleanup_images_collect_post_videos( $post_id ) {
+		$post = get_post( $post_id );
+		if ( ! $post ) {
+			return array();
+		}
+
+		$content   = $post->post_content;
+		$video_ids = array();
+
+		// 1. <video> and <source> tags: grab their src attribute.
+		if ( preg_match_all( '/<(?:video|source)\b[^>]*\bsrc=[\'"]([^\'"]+)[\'"]/i', $content, $matches ) ) {
+			foreach ( $matches[1] as $url ) {
+				$video_ids[] = $this->cleanup_images_resolve_video_url( $url );
+			}
+		}
+
+		// 2. [video] shortcode: src / mp4 / webm / ogv / m4v attributes.
+		if ( preg_match_all( '/\[video\b[^\]]*\]/i', $content, $shortcodes ) ) {
+			foreach ( $shortcodes[0] as $sc ) {
+				if ( preg_match_all( '/\b(?:src|mp4|webm|ogv|m4v)\s*=\s*[\'"]([^\'"]+)[\'"]/i', $sc, $attrs ) ) {
+					foreach ( $attrs[1] as $url ) {
+						$video_ids[] = $this->cleanup_images_resolve_video_url( $url );
+					}
+				}
+			}
+		}
+
+		// 3. Direct attachment ID hints left by WP (class="wp-video-{id}" or id="video-{id}").
+		if ( preg_match_all( '/class="[^"]*wp-video-(\d+)[^"]*"/', $content, $matches ) ) {
+			foreach ( $matches[1] as $id ) {
+				$video_ids[] = absint( $id );
+			}
+		}
+		if ( preg_match_all( '/\bid="video-(\d+)"/', $content, $matches ) ) {
+			foreach ( $matches[1] as $id ) {
+				$video_ids[] = absint( $id );
+			}
+		}
+
+		// Drop unresolved (0) entries, dedupe, then keep only real video attachments.
+		$video_ids = array_filter( $video_ids );
+		$video_ids = array_unique( $video_ids );
+
+		$valid_ids = array();
+		foreach ( $video_ids as $id ) {
+			if ( 'attachment' !== get_post_type( $id ) ) {
+				continue;
+			}
+			$mime = get_post_mime_type( $id );
+			// ponytail: host-only compare for URLs; self-hosted videos on a subdomain/CDN are treated as external and skipped (matches image behavior).
+			if ( 0 === strpos( (string) $mime, 'video/' ) ) {
+				$valid_ids[] = $id;
+			}
+		}
+
+		return $valid_ids;
+	}
+
+	/**
+	 * Resolve a local media URL to its attachment ID.
+	 *
+	 * Bucket URLs are resolved with an indexed equality lookup first. That matters
+	 * because Advanced Media Offloader 4.7.0 hooks attachment_url_to_postid() and
+	 * falls back to a `LIKE '%/<basename>'` scan over the whole postmeta table on a
+	 * miss, which takes tens of seconds on a large library.
+	 *
+	 * w2p_media_url_to_attachment_id() returns null for non-bucket URLs, so those
+	 * still go through core (which is already fast for them).
+	 *
+	 * @param string $url Media URL.
+	 * @return int Attachment ID, or 0 when unresolved.
+	 */
+	private function cleanup_images_resolve_attachment_url( $url ) {
+		$id = w2p_media_url_to_attachment_id( $url );
+
+		if ( null !== $id ) {
+			return $id;
+		}
+
+		return (int) attachment_url_to_postid( $url );
+	}
+
+	/**
+	 * Resolve a (possibly external) URL to a local video attachment ID.
+	 *
+	 * @param string $url Raw media URL found in post content.
+	 * @return int Attachment ID, or 0 when external / unresolved.
+	 */
+	private function cleanup_images_resolve_video_url( $url ) {
+		$site_domain = parse_url( home_url(), PHP_URL_HOST );
+		$url_domain  = parse_url( (string) $url, PHP_URL_HOST );
+
+		// External videos (e.g. YouTube embeds) are never local attachments.
+		if ( $url_domain && $url_domain !== $site_domain ) {
+			return 0;
+		}
+
+		$id = $this->cleanup_images_resolve_attachment_url( $url );
+
+		// Strip a trailing size suffix (e.g. clip-640x360.mp4) and retry.
+		if ( ! $id ) {
+			$clean_url = preg_replace( '/-\d+x\d+(?=\.(?:mp4|webm|ogv|m4v|mov|avi|wmv|flv)$)/i', '', (string) $url );
+			if ( $clean_url !== (string) $url ) {
+				$id = $this->cleanup_images_resolve_attachment_url( $clean_url );
+			}
+		}
+
+		return $id ? absint( $id ) : 0;
 	}
 }

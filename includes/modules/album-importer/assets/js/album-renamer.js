@@ -44,9 +44,15 @@
 	 * @param {string} fallback 兜底文案。
 	 * @return {string}
 	 */
-	function t(key) {
-		var out = i18n[key] || key;
-		var values = Array.prototype.slice.call(arguments, 2);
+	function t(key, fallback) {
+		var args = Array.prototype.slice.call(arguments, 1);
+		if (typeof args[0] === 'string') {
+			fallback = args.shift();
+		} else {
+			fallback = '';
+		}
+		var out = i18n[key] || fallback || key;
+		var values = args;
 
 		values.forEach(function (value, index) {
 			out = out.replace('%' + (index + 1) + '$s', value);
@@ -539,6 +545,10 @@
 	 * （实测 us-core 过滤器索引器每篇 4~7 条 SQL），串行是为了不占满只有 6 个子进程的 FPM 池。
 	 */
 	function applyRename() {
+		if (applying || loading) {
+			return;
+		}
+
 		var pending = getPending();
 
 		if (!pending.length) {
@@ -546,8 +556,14 @@
 			return;
 		}
 
+		// One operation id spans all batches; the server keeps the first snapshot per ID.
+		var opId = 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
 		confirmThen(t('confirmApply', pending.length), function () {
-			runApply(pending);
+			if (applying || loading) {
+				return;
+			}
+			runApply(pending, 0, pending.length, opId, true);
 		});
 	}
 
@@ -558,7 +574,7 @@
 	 * @param {number} done      已完成数（递归时透传）。
 	 * @param {number} sentTotal 已发出的总条数（用于「跳过备份」判断）。
 	 */
-	function runApply(pending, done, sentTotal) {
+	function runApply(pending, done, sentTotal, opId, isFirst) {
 		done = done || 0;
 		sentTotal = sentTotal || pending.length;
 
@@ -574,6 +590,9 @@
 			return;
 		}
 
+		applying = true;
+		refreshControls();
+
 		var chunk = pending.slice(0, BATCH);
 		var rest = pending.slice(BATCH);
 
@@ -581,8 +600,10 @@
 
 		request({
 			action: 'w2p_album_rename_apply',
+			op_id: opId,
+			op_start: isFirst ? 1 : 0,
 			items: JSON.stringify(chunk.map(function (item) {
-				return { id: item.id, title: item.title };
+				return { id: item.id, title: item.pending };
 			}))
 		}, 120000)
 			.done(function (res) {
@@ -594,31 +615,56 @@
 					return;
 				}
 
-				// 落库成功的行：标题就地更新，清掉 pending。
-				(res.data.skipped || {});
-				Object.keys(res.data.skipped || {}).forEach(function (id) {
-					rows[parseInt(id, 10)] && (rows[parseInt(id, 10)].pending = null);
-				});
+				var skipped = res.data.skipped || {};
+				var skippedIds = Object.keys(skipped);
+				var hasSkipped = function (id) {
+					return Object.prototype.hasOwnProperty.call(skipped, String(id));
+				};
 
+				// Only rows that were actually written update the UI; failed rows keep
+				// their original title and pending value so they can be retried.
 				chunk.forEach(function (item) {
+					if (hasSkipped(item.id)) {
+						return;
+					}
 					var row = rows[item.id];
 					if (row) {
-						row.title = item.title;
+						// item.pending is the NEW title; item.title is the old one.
+						var nextTitle = item.pending;
+						row.title = nextTitle;
 						row.pending = null;
 						var $tr = $('#w2p-album-rename-rows tr[data-id="' + item.id + '"]');
-						$tr.find('.w2p-album-cell-title').text(item.title).attr('title', item.title);
+						$tr.find('.w2p-album-cell-title').text(nextTitle).attr('title', nextTitle);
 					}
 				});
 
+				if (skippedIds.length < chunk.length) {
+					$('#w2p-album-rename-undo-btn').prop('disabled', false);
+				}
+
+				if (skippedIds.length > 0) {
+					toast(skipped[skippedIds[0]] || t('applyFailed'), 'error');
+				}
+
+				// Count only rows the server actually updated (not merely "not skipped").
+				var updatedCount = res.data && typeof res.data.updated !== 'undefined'
+					? (parseInt(res.data.updated, 10) || 0)
+					: (chunk.length - skippedIds.length);
+				if (updatedCount > 0) {
+					$('#w2p-album-rename-undo-btn').prop('disabled', false);
+				}
+
 				// 串行 + 80ms 节流：给 FPM 池子腾出子进程的时间。
 				window.setTimeout(function () {
-					runApply(rest, done + chunk.length, sentTotal);
+					runApply(rest, done + updatedCount, sentTotal, opId, false);
 				}, 80);
 			})
 			.fail(function () {
 				applying = false;
 				setProgress(false);
 				refreshControls();
+				// The server may have committed before the response was lost — expose Undo.
+				$('#w2p-album-rename-undo-btn').prop('disabled', false);
 				toast(t('applyFailed'), 'error');
 			});
 	}
@@ -627,11 +673,23 @@
 	 * 撤销：恢复上一次批量重命名前的标题。
 	 */
 	function undoRename() {
+		if (applying || loading) {
+			return;
+		}
+
 		confirmThen(t('confirmUndo'), function () {
+			// Re-check after the async confirm modal.
+			if (applying || loading) {
+				return;
+			}
+			applying = true;
+			refreshControls();
 			$('#w2p-album-rename-undo-btn').prop('disabled', true);
 
 			request({ action: 'w2p_album_rename_rollback' }, 120000)
 				.done(function (res) {
+					applying = false;
+					refreshControls();
 					if (!res || !res.success) {
 						toast((res && res.data) || t('undoFailed'), 'error');
 						$('#w2p-album-rename-undo-btn').prop('disabled', false);
@@ -639,11 +697,18 @@
 					}
 
 					toast(t('undone', res.data.restored));
+					// Failed restore rows stay in the snapshot and can be retried.
+					$('#w2p-album-rename-undo-btn').prop('disabled', !(res.data.failed > 0));
+					if (res.data.failed > 0) {
+						toast(t('applyFailed'), 'error');
+					}
 
 					// 整表重载：被恢复的可能是任意一篇，包括没被勾选的那些。
 					loadPage(false);
 				})
 				.fail(function () {
+					applying = false;
+					refreshControls();
 					toast(t('undoFailed'), 'error');
 					$('#w2p-album-rename-undo-btn').prop('disabled', false);
 				});

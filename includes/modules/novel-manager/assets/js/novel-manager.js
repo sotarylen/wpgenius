@@ -715,7 +715,7 @@ jQuery(document).ready(function ($) {
     // =========================================================================
     let parsedChapters = [];
     let isImporting = false;
-    let activeTaskId = '';
+    let activeTaskId = $('#w2p_current_task_id').val() || '';
     let currentNovelId = 0;
     let currentNovelPermalink = '';
 
@@ -765,6 +765,9 @@ jQuery(document).ready(function ($) {
                 }
 
                 const data = res.data;
+                if (isImporting) {
+                    return; // A parse response must not replace the plan while an import is running.
+                }
                 parsedChapters = data.chapters || [];
                 activeTaskId = data.task_id || '';
                 $('#w2p_current_task_id').val(activeTaskId);
@@ -833,6 +836,9 @@ jQuery(document).ready(function ($) {
 
     // 渲染预览表格
     function renderChaptersTable() {
+        if (isImporting) {
+            return; // Plan is locked while staging/importing.
+        }
         const tbody = $('#w2p-chapters-preview-tbody');
         tbody.empty();
 
@@ -1045,6 +1051,7 @@ jQuery(document).ready(function ($) {
     $('#w2p-preview-batch-title-btn').on('click', function (e) {
         e.preventDefault();
         e.stopPropagation();
+        if (isImporting) return;
         if (!parsedChapters || parsedChapters.length === 0) {
             showToast('No chapters to modify.', 'warning');
             return;
@@ -1067,6 +1074,7 @@ jQuery(document).ready(function ($) {
     // 应用批量修改标题
     $(document).on('click', '.w2p-batch-title-apply-btn', function (e) {
         e.preventDefault();
+        if (isImporting) return;
         const ctx = currentBatchTitleContext;
         const findVal = $('#w2p-' + ctx + '-batch-title-find').val();
         const replaceVal = $('#w2p-' + ctx + '-batch-title-replace').val() || '';
@@ -1146,6 +1154,9 @@ jQuery(document).ready(function ($) {
 
     // 重新生成章节索引号 (复用后端 W2P_Novel_Helper 权威计算，轻量传输仅发送卷名和标题)
     function regenerateChapterIndexes() {
+        if (isImporting) {
+            return; // Plan is locked while staging/importing.
+        }
         if (!parsedChapters || parsedChapters.length === 0) {
             return;
         }
@@ -1164,6 +1175,9 @@ jQuery(document).ready(function ($) {
             chapters: JSON.stringify(payload)
         }, function (res) {
             $btn.prop('disabled', false);
+            if (isImporting) {
+                return; // A request already in flight must not mutate the locked plan.
+            }
             if (res.success && res.data && Array.isArray(res.data.items)) {
                 res.data.items.forEach(function (item, idx) {
                     if (parsedChapters[idx]) {
@@ -1195,6 +1209,7 @@ jQuery(document).ready(function ($) {
     $(document).on('click', '.w2p-sortable-th[data-sort="index"]', function (e) {
         e.preventDefault();
         e.stopPropagation();
+        if (isImporting) return; // Chapter plan is locked while staging/importing.
         if (!parsedChapters || parsedChapters.length === 0) return;
 
         indexSortAsc = !indexSortAsc;
@@ -1326,6 +1341,8 @@ jQuery(document).ready(function ($) {
     function startBatchImportFlow(novelId, taskId, startOffset) {
         isImporting = true;
         currentNovelId = novelId;
+        $('#w2p-preview-reparse-btn, #w2p-preview-batch-vol-btn, #w2p-preview-batch-del-btn, #w2p-preview-batch-title-btn, #w2p-preview-regen-index-btn').prop('disabled', true);
+        $('#w2p-chapters-preview-tbody').find('input, select, button').prop('disabled', true);
 
         const commitBtn = $('#w2p-novel-commit-import-btn');
         commitBtn.prop('disabled', true);
@@ -1338,7 +1355,9 @@ jQuery(document).ready(function ($) {
 
         const batchSize = 25;
         let currentOffset = startOffset || 0;
-        const totalCount = parsedChapters.length;
+        // Snapshot the plan for this entire run: later UI mutations cannot change what is sent.
+        const planChapters = parsedChapters.slice();
+        const totalCount = planChapters.length;
 
         progressContainer.show();
         const initialPct = totalCount > 0 ? Math.round((currentOffset / totalCount) * 100) : 0;
@@ -1351,7 +1370,7 @@ jQuery(document).ready(function ($) {
                 return;
             }
 
-            const chunk = parsedChapters.slice(currentOffset, currentOffset + batchSize);
+            const chunk = planChapters.slice(currentOffset, currentOffset + batchSize);
             progressStatus.text('Importing chapters ' + (currentOffset + 1) + ' - ' + Math.min(currentOffset + chunk.length, totalCount) + '...');
 
             $.post(params.ajaxUrl, {
@@ -1359,6 +1378,7 @@ jQuery(document).ready(function ($) {
                 nonce: params.importNonce,
                 novel_id: novelId,
                 task_id: taskId,
+                position: currentOffset,
                 chapters: JSON.stringify(chunk)
             }, function (resBatch) {
                 if (!resBatch.success) {
@@ -1379,10 +1399,15 @@ jQuery(document).ready(function ($) {
 
         function finishImport(success, info) {
             isImporting = false;
-            commitBtn.prop('disabled', false);
-            $('#w2p-preview-reparse-btn, #w2p-preview-batch-vol-btn, #w2p-preview-batch-del-btn').prop('disabled', false);
+            // Failed imports must resume the existing task instead of restarting from chapter 1.
+            commitBtn.prop('disabled', !success);
+            $('#w2p-preview-reparse-btn, #w2p-preview-batch-vol-btn, #w2p-preview-batch-del-btn, #w2p-preview-batch-title-btn, #w2p-preview-regen-index-btn').prop('disabled', false);
+            if (!success) {
+                $('#w2p-chapters-preview-tbody').find('input, select, button').prop('disabled', false);
+            }
 
             if (success) {
+                $('#w2p-active-task-alert').slideUp(200);
                 progressBar.css('width', '100%');
                 progressStatus.text(i18n.importSuccess || 'Import complete!');
                 showToast(i18n.importSuccess || 'Novel and chapters successfully imported!', 'success');
@@ -1398,10 +1423,68 @@ jQuery(document).ready(function ($) {
             } else {
                 showToast(info, 'error');
                 progressStatus.text('Paused/Error: ' + info);
+                // Expose the Resume entry so the user continues from saved progress.
+                $('#w2p-chapters-preview-tbody').find('input, select, button').prop('disabled', false);
+                $('#w2p-active-task-alert').removeClass('w2p-hidden').slideDown(200);
             }
         }
 
         importNextBatch();
+    }
+
+    /**
+     * Stage the final (post-preview) chapter list in 25-chapter chunks before
+     * creating the novel. Resolving means every chunk is on disk and the task
+     * JSON has been atomically replaced with this exact list.
+     */
+    function stageImportChapters(chapters, taskId, $status, $bar) {
+        var dfd = $.Deferred();
+        var batchSize = 25;
+        var totalChapters = chapters.length;
+        var totalBatches = Math.ceil(totalChapters / batchSize);
+        if (totalBatches < 1) {
+            dfd.resolve();
+            return dfd.promise();
+        }
+        var batch = 1;
+
+        function sendBatch() {
+            var start = (batch - 1) * batchSize;
+            var chunk = chapters.slice(start, start + batchSize);
+            $status.text('Staging import plan ' + batch + ' / ' + totalBatches + '...');
+            if ($bar) {
+                $bar.css('width', Math.max(5, Math.round((batch - 1) / totalBatches * 100)) + '%');
+            }
+            $.post(params.ajaxUrl, {
+                action: 'w2p_novel_stage_import_chapters',
+                nonce: params.importNonce,
+                task_id: taskId,
+                batch: batch,
+                total_batches: totalBatches,
+                total_chapters: totalChapters,
+                chapters: JSON.stringify(chunk)
+            }, function (res) {
+                if (!res || !res.success) {
+                    dfd.reject((res && res.data) || 'Failed to stage the import plan.');
+                    return;
+                }
+                if (batch >= totalBatches) {
+                    if (!res.data || res.data.complete !== true) {
+                        dfd.reject('Staging did not complete.');
+                        return;
+                    }
+                    dfd.resolve();
+                    return;
+                }
+                batch++;
+                sendBatch();
+            }).fail(function () {
+                dfd.reject('Network error while staging the import plan.');
+            });
+        }
+
+        sendBatch();
+        return dfd.promise();
     }
 
     // 点击“继续导入”按钮，原生直接刷新页面（干净彻底重置所有状态）
@@ -1479,6 +1562,10 @@ jQuery(document).ready(function ($) {
     });
 
     function executeCommitImport() {
+        if (isImporting) {
+            return;
+        }
+
         const novelTitle = $('#w2p_novel_title').val() || (selectedExistingNovel ? selectedExistingNovel.title : '');
         if (!novelTitle) {
             showToast('Please enter a novel title.', 'error');
@@ -1517,21 +1604,53 @@ jQuery(document).ready(function ($) {
         progressStatus.text(i18n.importingNovel || 'Creating / Preparing Novel record...');
         progressBar.css('width', '5%');
 
-        $.post(params.ajaxUrl, novelData, function (resNovel) {
-            if (!resNovel.success) {
-                showToast(resNovel.data || 'Failed to create novel.', 'error');
-                progressStatus.text('Error: ' + (resNovel.data || 'Failed to create novel.'));
-                return;
-            }
+        var importTaskId = activeTaskId || $('#w2p_current_task_id').val();
+        var commitBtnEl = $('#w2p-novel-commit-import-btn');
 
-            const novelId = resNovel.data.novel_id;
-            currentNovelPermalink = (resNovel.data && resNovel.data.permalink) ? resNovel.data.permalink : '';
-            startBatchImportFlow(novelId, activeTaskId || $('#w2p_current_task_id').val(), 0);
+        if (!importTaskId) {
+            showToast('Import task is missing. Re-upload the document first.', 'error');
+            return;
+        }
 
-        }).fail(function () {
-            showToast('Network error when creating novel.', 'error');
-            progressStatus.text('Network error when creating novel.');
-        });
+        isImporting = true;
+        commitBtnEl.prop('disabled', true);
+        $('#w2p-preview-reparse-btn, #w2p-preview-batch-vol-btn, #w2p-preview-batch-del-btn, #w2p-preview-batch-title-btn, #w2p-preview-regen-index-btn').prop('disabled', true);
+        $('#w2p-chapters-preview-tbody').find('input, select, button').prop('disabled', true);
+
+        var abortCommit = function (msg) {
+            isImporting = false;
+            commitBtnEl.prop('disabled', false);
+            $('#w2p-preview-reparse-btn, #w2p-preview-batch-vol-btn, #w2p-preview-batch-del-btn, #w2p-preview-batch-title-btn, #w2p-preview-regen-index-btn').prop('disabled', false);
+            $('#w2p-chapters-preview-tbody').find('input, select, button').prop('disabled', false);
+            showToast(msg || 'Import could not start.', 'error');
+            progressStatus.text('Error: ' + (msg || 'Import could not start.'));
+        };
+
+        var commitNovelRequest = function () {
+            $.post(params.ajaxUrl, novelData, function (resNovel) {
+                if (!resNovel.success) {
+                    abortCommit(resNovel.data || 'Failed to create novel.');
+                    return;
+                }
+
+                const novelId = resNovel.data.novel_id;
+                currentNovelPermalink = (resNovel.data && resNovel.data.permalink) ? resNovel.data.permalink : '';
+                startBatchImportFlow(novelId, importTaskId, 0);
+
+            }).fail(function () {
+                abortCommit('Network error when creating novel.');
+            });
+        };
+
+        stageImportChapters(parsedChapters, importTaskId, progressStatus, progressBar)
+            .done(function () {
+                progressStatus.text(i18n.importingNovel || 'Creating / Preparing Novel record...');
+                progressBar.css('width', '5%');
+                commitNovelRequest();
+            })
+            .fail(function (msg) {
+                abortCommit(msg || 'Failed to stage the import plan.');
+            });
     }
 
     // =========================================================================
@@ -1540,6 +1659,9 @@ jQuery(document).ready(function ($) {
     $('#w2p-resume-task-btn').on('click', function (e) {
         e.preventDefault();
         e.stopPropagation();
+        if (isImporting) {
+            return;
+        }
         clearCsfFormWarning();
 
         const btn = $(this);
@@ -1550,6 +1672,10 @@ jQuery(document).ready(function ($) {
             nonce: params.importNonce
         }, function (res) {
             btn.prop('disabled', false).html('<i class="fa-solid fa-play"></i> Resume Import Now');
+
+            if (isImporting) {
+                return; // Another flow started while the resume request was in flight.
+            }
 
             if (!res.success) {
                 showToast(res.data || 'Failed to get task data.', 'error');
@@ -1588,13 +1714,22 @@ jQuery(document).ready(function ($) {
             return;
         }
 
+        const discardTaskId = activeTaskId || $('#w2p_current_task_id').val() || '';
+        if (!discardTaskId) {
+            showToast('Task ID is missing.', 'error');
+            return;
+        }
+
         $.post(params.ajaxUrl, {
             action: 'w2p_novel_discard_active_task',
-            nonce: params.importNonce
+            nonce: params.importNonce,
+            task_id: discardTaskId
         }, function (res) {
             if (res.success) {
                 $('#w2p-active-task-alert').slideUp(200);
                 showToast('Task discarded.', 'success');
+            } else {
+                showToast(res.data || 'Could not discard the task.', 'error');
             }
         });
     });

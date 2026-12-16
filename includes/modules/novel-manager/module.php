@@ -136,6 +136,7 @@ class W2P_NovelManagerModule extends W2P_Abstract_Module {
 		add_action( 'wp_ajax_w2p_novel_inspect_header', array( $this, 'ajax_inspect_header' ) );
 		add_action( 'wp_ajax_w2p_novel_parse_file', array( $this, 'ajax_parse_file' ) );
 		add_action( 'wp_ajax_w2p_novel_create_novel', array( $this, 'ajax_create_novel' ) );
+		add_action( 'wp_ajax_w2p_novel_stage_import_chapters', array( $this, 'ajax_stage_import_chapters' ) );
 		add_action( 'wp_ajax_w2p_novel_import_batch', array( $this, 'ajax_import_batch' ) );
 		add_action( 'wp_ajax_w2p_novel_get_active_task', array( $this, 'ajax_get_active_task' ) );
 		add_action( 'wp_ajax_w2p_novel_discard_active_task', array( $this, 'ajax_discard_active_task' ) );
@@ -725,6 +726,23 @@ class W2P_NovelManagerModule extends W2P_Abstract_Module {
 			'total_chapters'  => isset( $_POST['total_chapters'] ) ? absint( $_POST['total_chapters'] ) : 0,
 		);
 
+		// Idempotent create: a retried request for the same active task returns the
+		// existing novel instead of creating a duplicate or resetting progress.
+		if ( '' !== $novel_data['task_id'] ) {
+			$active_task = get_option( 'w2p_novel_active_import_task', null );
+			if ( is_array( $active_task ) && ! empty( $active_task['task_id'] ) && (string) $active_task['task_id'] === (string) $novel_data['task_id']
+				&& ! empty( $active_task['novel_id'] ) && 'novel' === get_post_type( (int) $active_task['novel_id'] ) ) {
+				$existing_novel = (int) $active_task['novel_id'];
+				wp_send_json_success(
+					array(
+						'novel_id'  => $existing_novel,
+						'permalink' => get_permalink( $existing_novel ),
+						'resumed'   => true,
+					)
+				);
+			}
+		}
+
 		$importer = new W2P_Novel_Importer();
 		$novel_id = $importer->create_or_update_novel( $novel_data );
 
@@ -750,9 +768,11 @@ class W2P_NovelManagerModule extends W2P_Abstract_Module {
 			wp_send_json_error( __( 'Permission denied.', 'wp-genius' ) );
 		}
 
-		$novel_id  = isset( $_POST['novel_id'] ) ? absint( $_POST['novel_id'] ) : 0;
-		$author_id = isset( $_POST['author_id'] ) ? absint( $_POST['author_id'] ) : get_current_user_id();
-		$task_id   = isset( $_POST['task_id'] ) ? sanitize_file_name( wp_unslash( $_POST['task_id'] ) ) : '';
+		$novel_id     = isset( $_POST['novel_id'] ) ? absint( $_POST['novel_id'] ) : 0;
+		$author_id    = isset( $_POST['author_id'] ) ? absint( $_POST['author_id'] ) : get_current_user_id();
+		$task_id      = isset( $_POST['task_id'] ) ? sanitize_file_name( wp_unslash( $_POST['task_id'] ) ) : '';
+		$raw_position = isset( $_POST['position'] ) ? wp_unslash( $_POST['position'] ) : '';
+		$position     = ( is_string( $raw_position ) || is_int( $raw_position ) ) && preg_match( '/^\d+$/', (string) $raw_position ) ? (int) $raw_position : -1;
 
 		if ( ! $novel_id || get_post_type( $novel_id ) !== 'novel' ) {
 			wp_send_json_error( __( 'Invalid novel ID.', 'wp-genius' ) );
@@ -766,13 +786,133 @@ class W2P_NovelManagerModule extends W2P_Abstract_Module {
 		}
 
 		$importer = new W2P_Novel_Importer();
-		$res      = $importer->import_chapters_batch( $novel_id, $chapters, $author_id, $task_id );
+		$res      = $importer->import_chapters_batch( $novel_id, $chapters, $author_id, $task_id, $position );
 
 		if ( empty( $res['success'] ) ) {
 			wp_send_json_error( isset( $res['message'] ) ? $res['message'] : __( 'Import failed.', 'wp-genius' ) );
 		}
 
 		wp_send_json_success( $res );
+	}
+
+	/**
+	 * AJAX: stage the final (post-preview) chapter list in chunks.
+	 *
+	 * Each chunk is at most 25 chapters / 2 MB. Once every batch file is
+	 * present, task_<id>.json is atomically replaced with the staged chapters
+	 * so a later Resume sees the same list the user actually edited.
+	 */
+	public function ajax_stage_import_chapters() {
+		check_ajax_referer( 'w2p_novel_import_nonce', 'nonce' );
+
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( __( 'Permission denied.', 'wp-genius' ) );
+		}
+
+		$task_id        = isset( $_POST['task_id'] ) ? sanitize_file_name( wp_unslash( $_POST['task_id'] ) ) : '';
+		$batch          = isset( $_POST['batch'] ) ? absint( $_POST['batch'] ) : 0;
+		$total_batches  = isset( $_POST['total_batches'] ) ? absint( $_POST['total_batches'] ) : 0;
+		$total_chapters = isset( $_POST['total_chapters'] ) ? absint( $_POST['total_chapters'] ) : 0;
+		$raw_chapters   = isset( $_POST['chapters'] ) ? wp_unslash( $_POST['chapters'] ) : '';
+
+		if ( '' === $task_id || $batch < 1 || $total_batches < 1 || $batch > $total_batches || $total_batches > 2000 ) {
+			wp_send_json_error( __( 'Invalid import plan chunk.', 'wp-genius' ) );
+		}
+		if ( ! is_string( $raw_chapters ) || strlen( $raw_chapters ) > 2 * 1024 * 1024 ) {
+			wp_send_json_error( __( 'Import plan chunk is too large.', 'wp-genius' ) );
+		}
+
+		$chapters = json_decode( $raw_chapters, true );
+		if ( empty( $chapters ) || ! is_array( $chapters ) ) {
+			wp_send_json_error( __( 'Import plan chunk is empty.', 'wp-genius' ) );
+		}
+		if ( count( $chapters ) > 25 ) {
+			wp_send_json_error( __( 'Import plan chunk exceeds 25 chapters.', 'wp-genius' ) );
+		}
+		if ( $total_chapters < 1 ) {
+			wp_send_json_error( __( 'Import plan total chapter count is required.', 'wp-genius' ) );
+		}
+
+		$temp_dir  = W2P_Novel_Importer::get_temp_dir();
+		$task_file = $temp_dir . '/task_' . $task_id . '.json';
+		if ( ! file_exists( $task_file ) ) {
+			wp_send_json_error( __( 'Import task not found.', 'wp-genius' ) );
+		}
+
+		$stage_dir = $temp_dir . '/task_' . $task_id . '.stage';
+		if ( ! is_dir( $stage_dir ) && ! wp_mkdir_p( $stage_dir ) ) {
+			wp_send_json_error( __( 'Failed to create staging directory.', 'wp-genius' ) );
+		}
+
+		if ( 1 === $batch ) {
+			// New staging run: drop any leftover parts from an abandoned attempt.
+			foreach ( (array) glob( $stage_dir . '/batch_*.json' ) as $stale ) {
+				@unlink( $stale );
+			}
+		}
+
+		$payload = wp_json_encode(
+			array(
+				'chapters' => $chapters,
+				'total'    => $total_chapters,
+			)
+		);
+		if ( false === $payload || false === file_put_contents( $stage_dir . '/batch_' . $batch . '.json', $payload, LOCK_EX ) ) {
+			wp_send_json_error( __( 'Failed to write import plan chunk.', 'wp-genius' ) );
+		}
+
+		for ( $i = 1; $i <= $total_batches; $i++ ) {
+			if ( ! file_exists( $stage_dir . '/batch_' . $i . '.json' ) ) {
+				wp_send_json_success(
+					array(
+						'complete' => false,
+						'batch'    => $batch,
+					)
+				);
+			}
+		}
+
+		// All chunks present: assemble in order and atomically replace the task file.
+		$combined = array();
+		for ( $i = 1; $i <= $total_batches; $i++ ) {
+			$part = json_decode( (string) file_get_contents( $stage_dir . '/batch_' . $i . '.json' ), true );
+			if ( ! is_array( $part ) || empty( $part['chapters'] ) || ! is_array( $part['chapters'] )
+				|| intval( $part['total'] ?? 0 ) !== $total_chapters ) {
+				wp_send_json_error( __( 'Staged import plan is corrupted.', 'wp-genius' ) );
+			}
+			$combined = array_merge( $combined, $part['chapters'] );
+		}
+
+		if ( count( $combined ) !== $total_chapters ) {
+			wp_send_json_error( __( 'Staged chapter count does not match the plan.', 'wp-genius' ) );
+		}
+
+		$existing = json_decode( (string) file_get_contents( $task_file ), true );
+		if ( ! is_array( $existing ) ) {
+			$existing = array();
+		}
+		$existing['task_id']        = $task_id;
+		$existing['chapters']       = $combined;
+		$existing['total_chapters'] = count( $combined );
+
+		$encoded = wp_json_encode( $existing );
+		$tmp     = $task_file . '.tmp.' . getmypid() . '.' . uniqid( '', true );
+		if ( false === $encoded || false === file_put_contents( $tmp, $encoded, LOCK_EX ) || ! @rename( $tmp, $task_file ) ) {
+			@unlink( $tmp );
+			wp_send_json_error( __( 'Failed to finalize the import plan.', 'wp-genius' ) );
+		}
+
+		foreach ( glob( $stage_dir . '/batch_*.json' ) as $stale ) {
+			@unlink( $stale );
+		}
+		@rmdir( $stage_dir );
+
+		wp_send_json_success(
+			array(
+				'complete'       => true,
+				'total_chapters' => count( $combined ),
+			)
+		);
 	}
 
 	/**
@@ -821,7 +961,15 @@ class W2P_NovelManagerModule extends W2P_Abstract_Module {
 		}
 
 		$task_id = isset( $_POST['task_id'] ) ? sanitize_file_name( wp_unslash( $_POST['task_id'] ) ) : '';
-		W2P_Novel_Importer::discard_active_task( $task_id );
+		if ( '' === $task_id ) {
+			wp_send_json_error( __( 'Task ID is required.', 'wp-genius' ) );
+		}
+
+		$discarded = W2P_Novel_Importer::discard_active_task( $task_id );
+		if ( ! $discarded ) {
+			wp_send_json_error( __( 'The task is no longer active.', 'wp-genius' ) );
+		}
+
 		wp_send_json_success( array( 'message' => __( 'Task discarded successfully.', 'wp-genius' ) ) );
 	}
 
@@ -1043,15 +1191,7 @@ class W2P_NovelManagerModule extends W2P_Abstract_Module {
 			return;
 		}
 		set_time_limit( 0 );
-		while ( true ) {
-			$ids = $this->get_novel_chapter_ids( $post_id, 100 );
-			if ( empty( $ids ) ) {
-				break;
-			}
-			foreach ( $ids as $chapter_id ) {
-				wp_trash_post( $chapter_id );
-			}
-		}
+		$this->delete_novel_chapters_in_loop( $post_id, true );
 	}
 
 	public function cascade_delete_chapters( $post_id ) {
@@ -1059,28 +1199,95 @@ class W2P_NovelManagerModule extends W2P_Abstract_Module {
 			return;
 		}
 		set_time_limit( 0 );
-		while ( true ) {
-			$ids = $this->get_novel_chapter_ids( $post_id, 100 );
+		$this->delete_novel_chapters_in_loop( $post_id, false );
+	}
+
+	/**
+	 * Walk chapter IDs with a strictly increasing cursor.
+	 *
+	 * A cursor guarantees each ID is requested at most once, so a chapter whose
+	 * trash/delete is refused can never be fetched again in an endless loop.
+	 * The cursor keeps advancing even when a hook vetoes an individual post.
+	 *
+	 * @param int  $novel_id Novel post ID.
+	 * @param bool $to_trash True = wp_trash_post (skips already-trashed chapters), false = force delete.
+	 * @return int Number of successful trash/delete operations.
+	 */
+	private function delete_novel_chapters_in_loop( $novel_id, $to_trash ) {
+		$after_id = 0;
+		$done     = 0;
+		$round    = 0;
+
+		while ( $round < 5000 ) {
+			++$round;
+			$ids = $this->get_novel_chapter_ids( $novel_id, 100, $after_id, $to_trash );
 			if ( empty( $ids ) ) {
 				break;
 			}
+
+			$max_id    = $after_id;
+			$batch_hit = 0;
 			foreach ( $ids as $chapter_id ) {
-				wp_delete_post( $chapter_id, true );
+				if ( $chapter_id > $max_id ) {
+					$max_id = $chapter_id;
+				}
+				$ok = $to_trash ? wp_trash_post( $chapter_id ) : wp_delete_post( $chapter_id, true );
+				if ( $ok ) {
+					++$done;
+					++$batch_hit;
+				}
 			}
+
+			if ( $max_id <= $after_id || 0 === $batch_hit ) {
+				break; // Cursor did not advance or whole batch was refused — no progress, stop.
+			}
+			$after_id = $max_id;
 		}
+
+		return $done;
 	}
 
-	private function get_novel_chapter_ids( $novel_id, $limit = 0 ) {
+	/**
+	 * Chapter IDs linked to a novel, optionally after a cursor.
+	 *
+	 * @param int  $novel_id      Novel ID.
+	 * @param int  $limit         Max rows (0 = unlimited).
+	 * @param int  $after_id      Only return post_id > this cursor.
+	 * @param bool $exclude_trash Exclude chapters already in trash / auto-draft.
+	 * @return int[]
+	 */
+	private function get_novel_chapter_ids( $novel_id, $limit = 0, $after_id = 0, $exclude_trash = false ) {
 		global $wpdb;
 
 		// %s 而非 %d：meta_value 是 LONGTEXT，整型比较会触发隐式转换令索引失效（实测 1.6s -> 1.6ms）
-		$sql = "SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = 'related_novel_id' AND meta_value = %s";
-		if ( $limit > 0 ) {
-			$sql .= ' LIMIT ' . (int) $limit;
+		$sql = "SELECT pm.post_id
+			FROM {$wpdb->postmeta} pm
+			INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+			WHERE pm.meta_key = 'related_novel_id'
+			AND pm.meta_value = %s
+			AND p.post_type = 'chapter'";
+
+		$args = array( (string) $novel_id );
+
+		if ( $exclude_trash ) {
+			$sql .= " AND p.post_status NOT IN ('trash', 'auto-draft')";
 		}
+		if ( $after_id > 0 ) {
+			$sql   .= ' AND pm.post_id > %d';
+			$args[] = (int) $after_id;
+		}
+
+		$sql .= ' ORDER BY pm.post_id ASC';
+
+		if ( $limit > 0 ) {
+			$sql   .= ' LIMIT %d';
+			$args[] = (int) $limit;
+		}
+
 		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
-		$ids = $wpdb->get_col( $wpdb->prepare( $sql, (string) $novel_id ) );
-		return array_map( 'absint', $ids );
+		$ids = $wpdb->get_col( $wpdb->prepare( $sql, $args ) );
+
+		return array_map( 'absint', (array) $ids );
 	}
 
 	private function count_novel_chapters( $novel_id ) {
@@ -1131,14 +1338,10 @@ class W2P_NovelManagerModule extends W2P_Abstract_Module {
 			wp_send_json_error( __( 'Invalid novel or permission denied.', 'wp-genius' ) );
 		}
 
-		while ( true ) {
-			$ids = $this->get_novel_chapter_ids( $novel_id, 50 );
-			if ( empty( $ids ) ) {
-				break;
-			}
-			foreach ( $ids as $chapter_id ) {
-				wp_delete_post( $chapter_id, true );
-			}
+		$this->delete_novel_chapters_in_loop( $novel_id, false );
+
+		if ( ! empty( $this->get_novel_chapter_ids( $novel_id, 1 ) ) ) {
+			wp_send_json_error( __( 'Some chapters could not be deleted. The novel was kept.', 'wp-genius' ) );
 		}
 
 		$deleted = wp_delete_post( $novel_id, true );

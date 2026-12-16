@@ -94,21 +94,22 @@ class W2P_Novel_Importer {
 	 */
 	public static function discard_active_task( $specified_task_id = '' ) {
 		$temp_dir = self::get_temp_dir();
+		$task     = get_option( 'w2p_novel_active_import_task', null );
 
-		if ( ! empty( $specified_task_id ) ) {
-			$json_file = $temp_dir . '/task_' . sanitize_file_name( $specified_task_id ) . '.json';
-			if ( file_exists( $json_file ) ) {
-				@unlink( $json_file );
+		// A caller naming a task may only discard that exact owned task.
+		if ( '' !== $specified_task_id ) {
+			if ( ! is_array( $task ) || empty( $task['task_id'] ) || (string) $task['task_id'] !== (string) $specified_task_id ) {
+				return false;
 			}
 		}
 
-		$task = get_option( 'w2p_novel_active_import_task', null );
-		if ( ! empty( $task ) && ! empty( $task['task_id'] ) ) {
+		if ( ! empty( $task ) && is_array( $task ) && ! empty( $task['task_id'] ) ) {
 			$json_file = $temp_dir . '/task_' . sanitize_file_name( $task['task_id'] ) . '.json';
 			if ( file_exists( $json_file ) ) {
 				@unlink( $json_file );
 			}
 		}
+
 		return delete_option( 'w2p_novel_active_import_task' );
 	}
 
@@ -1153,7 +1154,7 @@ class W2P_Novel_Importer {
 	 * @param string $task_id 任务 ID
 	 * @return array 导入结果统计
 	 */
-	public function import_chapters_batch( $novel_id, $chapters, $author_id = 0, $task_id = '' ) {
+	public function import_chapters_batch( $novel_id, $chapters, $author_id = 0, $task_id = '', $position = -1 ) {
 		if ( empty( $novel_id ) || get_post_type( $novel_id ) !== 'novel' ) {
 			return array(
 				'success' => false,
@@ -1161,9 +1162,53 @@ class W2P_Novel_Importer {
 			);
 		}
 
+		$active_task = get_option( 'w2p_novel_active_import_task', null );
+
+		// A named task must still be the active one, belong to this novel and be
+		// at the expected offset. Stale/duplicate batches write nothing.
+		if ( '' !== $task_id ) {
+			if ( ! is_array( $active_task ) || empty( $active_task['task_id'] ) || (string) $active_task['task_id'] !== (string) $task_id ) {
+				return array(
+					'success' => false,
+					'message' => __( 'This import task is no longer active. Resume the current task instead.', 'wp-genius' ),
+					'created' => 0,
+					'failed'  => 0,
+					'stale'   => true,
+				);
+			}
+			if ( intval( $active_task['novel_id'] ) !== intval( $novel_id ) ) {
+				return array(
+					'success' => false,
+					'message' => __( 'The import task belongs to another novel.', 'wp-genius' ),
+					'created' => 0,
+					'failed'  => 0,
+					'stale'   => true,
+				);
+			}
+			if ( $position < 0 ) {
+				return array(
+					'success' => false,
+					'message' => __( 'Batch position is required. Resume from the saved progress.', 'wp-genius' ),
+					'created' => 0,
+					'failed'  => 0,
+					'stale'   => true,
+				);
+			}
+			if ( intval( $active_task['imported_count'] ) !== intval( $position ) ) {
+				return array(
+					'success' => false,
+					'message' => __( 'This batch is out of date. Resume from the saved progress.', 'wp-genius' ),
+					'created' => 0,
+					'failed'  => 0,
+					'stale'   => true,
+				);
+			}
+		}
+
 		$author_id     = $author_id > 0 ? $author_id : get_current_user_id();
 		$created_count = 0;
 		$failed_count  = 0;
+		$fail_message  = '';
 		$current_time  = current_time( 'mysql' );
 
 		add_filter( 'smart_aui_skip_post_processing', '__return_true' );
@@ -1177,7 +1222,8 @@ class W2P_Novel_Importer {
 
 				if ( empty( $title ) ) {
 					++$failed_count;
-					continue;
+					$fail_message = __( 'A chapter has an empty title. Fix it and resume.', 'wp-genius' );
+					break;
 				}
 
 				$chapter_id = wp_insert_post(
@@ -1207,20 +1253,21 @@ class W2P_Novel_Importer {
 					++$created_count;
 				} else {
 					++$failed_count;
+					$fail_message = is_wp_error( $chapter_id ) ? $chapter_id->get_error_message() : __( 'Failed to create a chapter. Resume after fixing the cause.', 'wp-genius' );
+					break;
 				}
 			}
 		} finally {
 			remove_filter( 'smart_aui_skip_post_processing', '__return_true' );
 		}
-		// 同步推进断点续传进度
-		$active_task = get_option( 'w2p_novel_active_import_task', null );
-		if ( ! empty( $active_task ) && is_array( $active_task ) && intval( $active_task['novel_id'] ) === intval( $novel_id ) ) {
+		// 仅成功前缀推进进度；失败批次保留剩余章节，续跑从第一个失败处继续。
+		if ( '' !== $task_id && is_array( $active_task ) && (string) $active_task['task_id'] === (string) $task_id && intval( $active_task['novel_id'] ) === intval( $novel_id ) ) {
 			$active_task['imported_count'] = intval( $active_task['imported_count'] ) + $created_count;
 			$active_task['updated_at']     = current_time( 'mysql' );
 
-			if ( $active_task['imported_count'] >= intval( $active_task['total_chapters'] ) ) {
+			if ( 0 === $failed_count && $active_task['imported_count'] >= intval( $active_task['total_chapters'] ) ) {
 				// 全部导入完成，自动清理任务记录与临时缓存文件并刷新前后台缓存
-				self::discard_active_task();
+				self::discard_active_task( $task_id );
 				W2P_Novel_Helper::purge_novel_cache( $novel_id );
 			} else {
 				update_option( 'w2p_novel_active_import_task', $active_task );
@@ -1231,10 +1278,15 @@ class W2P_Novel_Importer {
 			gc_collect_cycles();
 		}
 
-		return array(
-			'success' => true,
+		$result = array(
+			'success' => 0 === $failed_count,
 			'created' => $created_count,
 			'failed'  => $failed_count,
 		);
+		if ( 0 !== $failed_count ) {
+			$result['message'] = $fail_message;
+		}
+
+		return $result;
 	}
 }

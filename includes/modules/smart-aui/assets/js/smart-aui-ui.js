@@ -7,6 +7,7 @@
 
     var progressUI = {
         isProcessing: false,
+        processingToken: 0,
         checkInterval: null,
         isIntercepting: false,
         originalButton: null,
@@ -166,7 +167,9 @@
         },
 
         cancel: function (force) {
-            // Direct stop without alert / confirm modal
+            // Direct stop without alert / confirm modal.
+            // Bump the token so any in-flight callbacks from the cancelled run are ignored.
+            this.processingToken = (this.processingToken || 0) + 1;
             this.isProcessing = false;
             this.hide();
         },
@@ -177,11 +180,18 @@
         skipAndPublish: function () {
             var self = this;
 
+            // Already cancelled / skipped / submitted: ignore repeated confirms.
+            if (!this.isProcessing) {
+                return;
+            }
+
             if (!confirm(w2pSmartAuiParams.i18n.confirmSkip)) {
                 return;
             }
 
-            // Stop processing
+            // Stop processing but remember this run's token so a later Cancel
+            // (token bump) can still stop the delayed submit.
+            var runToken = this.processingToken || 0;
             this.isProcessing = false;
 
             // Update status
@@ -189,6 +199,9 @@
 
             // Small delay so the user sees the feedback
             setTimeout(function () {
+                if (runToken !== (self.processingToken || 0)) {
+                    return; // Cancelled during the delay.
+                }
                 // Use the already partially replaced content
                 var processedContent = self.currentProcessingContent || self.getEditorContent();
 
@@ -196,6 +209,9 @@
 
                 // Wait for the editor update to finish
                 setTimeout(function () {
+                    if (runToken !== (self.processingToken || 0)) {
+                        return; // Cancelled during the delay.
+                    }
                     self.hide();
 
                     // Perform the publish
@@ -339,6 +355,7 @@
          */
         processPostMedia: function (postId, content, mediaItems, onComplete) {
             var self = this;
+            var runToken = self.processingToken || 0;
 
 
             // Ensure the thread count is valid
@@ -369,8 +386,8 @@
 
             // Recursive Worker Starter
             var startWorkers = function () {
-                if (!self.isProcessing) {
-                    return; // User cancelled
+                if (!self.isProcessing || runToken !== (self.processingToken || 0)) {
+                    return; // User cancelled or a newer run superseded this one.
                 }
 
                 while (active < maxConcurrent && queue.length > 0) {
@@ -437,7 +454,7 @@
                                         self.updateThreadPreview(slot, newUrl, 'success');
 
                                         // Handle content updates based on media type
-                                        if (currentContent) {
+                                        if (currentContent && self.isProcessing && runToken === (self.processingToken || 0)) {
                                             if (type === 'local-image') {
                                                 // For local images, just inject the ID class
                                                 if (response.data.attachment_id && mediaItem.tag) {
@@ -533,8 +550,8 @@
                 self.updateStats(total, success, failed, active, maxConcurrent, skipped);
 
                 if (queue.length === 0 && active === 0) {
-                    // All done for THIS post
-                    if (onComplete) {
+                    // All done for THIS post — only if this run was not cancelled/replaced.
+                    if (onComplete && self.isProcessing && runToken === (self.processingToken || 0)) {
                         onComplete(currentContent);
                     }
                 } else {
@@ -547,7 +564,7 @@
 
             // Watchdog
             setTimeout(function () {
-                if (queue.length > 0 && active === 0 && self.isProcessing) {
+                if (queue.length > 0 && active === 0 && self.isProcessing && runToken === (self.processingToken || 0)) {
                     startWorkers();
                 }
             }, 2000);
@@ -564,6 +581,8 @@
          */
         startAsyncProcessing: function (content, externalImages) {
             this.show();
+            this.processingToken = (this.processingToken || 0) + 1;
+            var runToken = this.processingToken;
             this.updateStatus(w2pSmartAuiParams.i18n.processingMedia || w2pSmartAuiParams.i18n.processingImages, true);
             this.processId = this.generateProcessId();
 
@@ -616,6 +635,9 @@
 
             // Use the new processPostMedia for all media types
             this.processPostMedia(postId, content, mediaItems, function (processedContent) {
+                if (!self.isProcessing || runToken !== self.processingToken) {
+                    return; // Cancelled or superseded while requests were in flight.
+                }
 
                 self.isProcessing = false;
                 self.updateStatus(w2pSmartAuiParams.i18n.allComplete, false);
@@ -624,6 +646,9 @@
                 self.setEditorContent(processedContent);
 
                 setTimeout(function () {
+                    if (runToken !== self.processingToken) {
+                        return; // Cancelled during the delay.
+                    }
                     self.hide();
                     // Perform the publish
                     self.submitForm(processedContent);
@@ -633,6 +658,8 @@
 
         startBulkProcessing: function (postIds, onAllComplete, onPostDone) {
             this.show();
+            this.processingToken = (this.processingToken || 0) + 1;
+            var bulkToken = this.processingToken;
 
             var self = this;
             var queue = postIds.slice();
@@ -696,6 +723,9 @@
 
 
                     setTimeout(function () {
+                        if (bulkToken !== self.processingToken) {
+                            return; // Cancelled or a newer run started during the completion delay.
+                        }
                         self.hide();
                         if (typeof onAllComplete === 'function') {
                             onAllComplete(true);

@@ -56,6 +56,9 @@ class W2P_Album_Renamer {
 	 */
 	const MAX_PAGE = 200;
 
+	/** 单次预览最多处理的条数（与 read_id_list 的 500 上限一致）。 */
+	const PREVIEW_MAX = 500;
+
 	/**
 	 * 批量落库单批条数。不宜再大：每篇 wp_update_post 都要走 save_post 钩子链。
 	 */
@@ -70,6 +73,9 @@ class W2P_Album_Renamer {
 	 * 备份里最多保留多少篇。超出部分丢弃并如实告知，避免 option 无限膨胀。
 	 */
 	const BACKUP_LIMIT = 5000;
+
+	/** 跨标签 Apply / Undo 互斥锁（自动过期）。 */
+	const LOCK_OPTION = 'w2p_album_rename_lock';
 
 	/**
 	 * 模板支持的变量清单。
@@ -644,8 +650,8 @@ class W2P_Album_Renamer {
 			return array();
 		}
 
-		// 上限护栏：单次预览不该超过一页的量。
-		$ids     = array_slice( $ids, 0, self::MAX_PAGE );
+		// 上限护栏：与输入侧 read_id_list() 的 500 上限保持一致，避免跨页选择被静默截断到一页量。
+		$ids     = array_slice( $ids, 0, self::PREVIEW_MAX );
 		$ids_str = implode( ',', $ids );
 
 		$rows = $wpdb->get_results(
@@ -757,11 +763,12 @@ class W2P_Album_Renamer {
 	 *     @type array $skipped 跳过的 ID => 原因
 	 * }
 	 */
-	public static function apply_titles( $items ) {
-		$pairs = self::normalize_items( $items );
+	public static function apply_titles( $items, $allow_empty = false, $preserve_whitespace = false ) {
+		$pairs = self::normalize_items( $items, $allow_empty, $preserve_whitespace );
 
-		$updated = 0;
-		$skipped = array();
+		$updated   = 0;
+		$skipped   = array();
+		$retryable = array();
 
 		foreach ( $pairs as $id => $new_title ) {
 			$post = get_post( $id );
@@ -779,13 +786,14 @@ class W2P_Album_Renamer {
 			$result = wp_update_post(
 				array(
 					'ID'         => $id,
-					'post_title' => $new_title,
+					'post_title' => wp_slash( $new_title ),
 				),
 				true
 			);
 
-			if ( is_wp_error( $result ) ) {
-				$skipped[ $id ] = $result->get_error_message();
+			if ( is_wp_error( $result ) || ! $result ) {
+				$skipped[ $id ] = is_wp_error( $result ) ? $result->get_error_message() : __( 'update failed', 'wp-genius' );
+				$retryable[]    = $id;
 				continue;
 			}
 
@@ -793,18 +801,21 @@ class W2P_Album_Renamer {
 		}
 
 		return array(
-			'updated' => $updated,
-			'skipped' => $skipped,
+			'updated'   => $updated,
+			'skipped'   => $skipped,
+			'retryable' => $retryable,
 		);
 	}
 
 	/**
 	 * 把入参统一成 `ID => 标题` 映射，两种形态都吃。
 	 *
-	 * @param array $items 原始入参。
+	 * @param array $items              原始入参。
+	 * @param bool  $allow_empty        允许空标题（回滚恢复原始空标题时需要）。
+	 * @param bool  $preserve_whitespace 保留首尾空白与反斜杠（回滚原标题时使用）。
 	 * @return array
 	 */
-	private static function normalize_items( $items ) {
+	private static function normalize_items( $items, $allow_empty = false, $preserve_whitespace = false ) {
 		$out = array();
 
 		foreach ( (array) $items as $key => $value ) {
@@ -816,8 +827,12 @@ class W2P_Album_Renamer {
 				$ti = (string) $value;
 			}
 
-			if ( $id > 0 && '' !== trim( $ti ) ) {
-				$out[ $id ] = trim( $ti );
+			if ( ! $preserve_whitespace ) {
+				$ti = trim( $ti );
+			}
+
+			if ( $id > 0 && ( $allow_empty || '' !== $ti ) ) {
+				$out[ $id ] = $ti;
 			}
 		}
 
@@ -827,45 +842,107 @@ class W2P_Album_Renamer {
 	/**
 	 * 记录原标题，供回滚用。
 	 *
-	 * 一次批量操作只留一份「最新快照」：连续两次操作时，上一次的快照被本次覆盖，
-	 * 回滚只会回到**最近一次操作前**的状态。这是刻意取舍——
-	 * 保留完整历史要按批累积 option，收益很低而复杂度不小。
+	 * 快照按 operation id 累积：首批（op_start=1）建立快照并记录每篇标题，后续批次
+	 * 只接受同一个 op_id、只补记尚未出现过的 ID（保留首次写入前的原始标题）。
+	 * 另一个操作（新 op_id）不能覆盖进行中的快照，除非它显式作为新操作的首批。
+	 * 空标题、首尾空白和反斜杠都按原样保存；超出上限或落库校验失败时返回
+	 * WP_Error，调用方必须拒绝本次写入。
 	 *
-	 * @param array $items ID => 新标题 的映射（写入前的状态才是回滚目标）。
-	 * @return array 备份统计。
+	 * @param array  $items    ID => 新标题 的映射（写入前的状态才是回滚目标）。
+	 * @param string $op_id    操作 ID（同一次 Apply 的全部批次共享）。
+	 * @param bool   $is_start 是否本次操作的首批。
+	 * @return array|WP_Error 备份统计。
 	 */
-	public static function save_backup( $items ) {
+	public static function save_backup( $items, $op_id = '', $is_start = false ) {
 		$pairs = self::normalize_items( $items );
-		$state = array(
-			'time'   => current_time( 'mysql' ),
-			'titles' => array(),
-		);
+		$op_id = (string) $op_id;
 
+		if ( '' === $op_id ) {
+			// Legacy direct calls without an operation id: fresh snapshot per call.
+			$is_start = true;
+		}
+
+		$state = get_option( self::BACKUP_OPTION );
+
+		// Replaying op_start for the same operation must not wipe its first snapshot.
+		if ( $is_start && '' !== $op_id && is_array( $state ) && isset( $state['op_id'] ) && (string) $state['op_id'] === $op_id && ! empty( $state['titles'] ) ) {
+			$is_start = false;
+		}
+
+		if ( $is_start ) {
+			$state = array(
+				'op_id'  => $op_id,
+				'time'   => current_time( 'mysql' ),
+				'titles' => array(),
+			);
+		} elseif ( ! is_array( $state ) || ! isset( $state['op_id'] ) || (string) $state['op_id'] !== $op_id || empty( $state['titles'] ) ) {
+			return new WP_Error(
+				'w2p_album_rename_op_mismatch',
+				__( 'The rename snapshot no longer matches this operation. Reload and start again.', 'wp-genius' )
+			);
+		}
+
+		$state['titles'] = isset( $state['titles'] ) && is_array( $state['titles'] ) ? $state['titles'] : array();
+
+		$added = 0;
 		foreach ( array_keys( $pairs ) as $id ) {
-			$title = get_post_field( 'post_title', $id );
-			if ( '' === $title ) {
-				continue;
+			if ( array_key_exists( $id, $state['titles'] ) ) {
+				continue; // First seen title wins across batches/retries.
 			}
-			$state['titles'][ $id ] = (string) $title;
+			if ( 'albums' !== get_post_type( $id ) ) {
+				continue; // Only real albums enter the snapshot.
+			}
+			// Raw title (no display filters): keeps '' / whitespace / backslashes exactly as stored.
+			$state['titles'][ $id ] = (string) get_post_field( 'post_title', $id, 'raw' );
+			++$added;
 		}
 
-		$truncated = 0;
 		if ( count( $state['titles'] ) > self::BACKUP_LIMIT ) {
-			$truncated       = count( $state['titles'] ) - self::BACKUP_LIMIT;
-			$state['titles'] = array_slice( $state['titles'], 0, self::BACKUP_LIMIT, true );
+			return new WP_Error(
+				'w2p_album_rename_limit',
+				sprintf(
+					/* translators: %d: max snapshot rows. */
+					__( 'The rename backup would exceed %d rows. Split the operation into smaller batches.', 'wp-genius' ),
+					self::BACKUP_LIMIT
+				)
+			);
 		}
 
-		update_option( self::BACKUP_OPTION, $state, false );
+		if ( $added > 0 || $is_start ) {
+			update_option( self::BACKUP_OPTION, $state, false );
+			$stored = get_option( self::BACKUP_OPTION );
+			$valid  = is_array( $stored ) && isset( $stored['op_id'] ) && (string) $stored['op_id'] === $op_id
+				&& isset( $stored['titles'] ) && is_array( $stored['titles'] ) && count( $stored['titles'] ) === count( $state['titles'] );
+			if ( $valid ) {
+				foreach ( $state['titles'] as $sid => $stitle ) {
+					if ( ! array_key_exists( $sid, $stored['titles'] ) || (string) $stored['titles'][ $sid ] !== (string) $stitle ) {
+						$valid = false;
+						break;
+					}
+				}
+			}
+			if ( ! $valid ) {
+				return new WP_Error(
+					'w2p_album_rename_failed',
+					__( 'Could not persist the rename backup. No titles were changed.', 'wp-genius' )
+				);
+			}
+			$state = $stored;
+		}
 
 		return array(
-			'saved'     => count( $state['titles'] ),
-			'truncated' => $truncated,
-			'time'      => $state['time'],
+			'saved'     => count( (array) $state['titles'] ),
+			'truncated' => 0,
+			'time'      => isset( $state['time'] ) ? $state['time'] : '',
+			'op_id'     => $op_id,
 		);
 	}
 
 	/**
 	 * 回滚到最近一次备份。
+	 *
+	 * 成功后只清除已真正恢复的条目；写库失败（retryable）的行保留在快照里供重试；
+	 * restored 是实际更新条数，不是快照条数。
 	 *
 	 * @return array|WP_Error
 	 */
@@ -888,16 +965,114 @@ class W2P_Album_Renamer {
 			}
 		}
 
-		$result = self::apply_titles( $pairs );
+		$result    = self::apply_titles( $pairs, true, true );
+		$retryable = array_flip( array_map( 'absint', isset( $result['retryable'] ) ? (array) $result['retryable'] : array() ) );
 
-		// 回滚完就把快照清掉，避免二次点击把同一份快照重复应用（此时已无意义）。
-		delete_option( self::BACKUP_OPTION );
+		$remaining = array();
+		foreach ( (array) $state['titles'] as $id => $title ) {
+			$id = absint( $id );
+			if ( $id > 0 && isset( $retryable[ $id ] ) ) {
+				$remaining[ $id ] = $title;
+			}
+		}
 
-		$result['restored'] = count( $pairs );
+		if ( empty( $remaining ) ) {
+			delete_option( self::BACKUP_OPTION );
+		} else {
+			$state['titles'] = $remaining;
+			$state['time']   = current_time( 'mysql' );
+			update_option( self::BACKUP_OPTION, $state, false );
+		}
+
+		$result['restored'] = $result['updated'];
+		$result['failed']   = count( $remaining );
 		$result['missing']  = $missing;
 		$result['time']     = isset( $state['time'] ) ? $state['time'] : '';
 
 		return $result;
+	}
+
+	/**
+	 * Short cross-tab lock shared by Apply and Undo (expires automatically).
+	 *
+	 * @param string $owner Lock owner token (op id / undo token).
+	 * @return bool
+	 */
+	public static function acquire_lock( $owner ) {
+		global $wpdb;
+		$owner = (string) $owner;
+		$value = time() . '|' . $owner;
+
+		$existing = $wpdb->get_var(
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Plugin-owned lock row; table name is core $wpdb->options.
+			$wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::LOCK_OPTION )
+		);
+		if ( is_string( $existing ) ) {
+			$parts = explode( '|', $existing, 2 );
+			if ( (int) $parts[0] >= time() - 30 ) {
+				return false;
+			}
+			// Remove the stale row only if it is still the same value we read.
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- See above.
+			$deleted = $wpdb->query(
+				$wpdb->prepare(
+					"DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
+					self::LOCK_OPTION,
+					$existing
+				)
+			);
+			if ( 1 !== (int) $deleted ) {
+				return false;
+			}
+		}
+
+		// INSERT IGNORE on the unique option_name key: exactly one concurrent caller wins.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- See above.
+		$inserted = $wpdb->query(
+			$wpdb->prepare(
+				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+				self::LOCK_OPTION,
+				$value
+			)
+		);
+
+		if ( 1 === (int) $inserted ) {
+			wp_cache_delete( self::LOCK_OPTION, 'options' );
+			return true;
+		}
+
+		return false;
+	}
+
+	/**
+	 * Release the lock if owned by this token.
+	 *
+	 * @param string $owner Lock owner token.
+	 * @return void
+	 */
+	public static function release_lock( $owner ) {
+		global $wpdb;
+		$existing = $wpdb->get_var(
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Plugin-owned lock row; table name is core $wpdb->options.
+			$wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::LOCK_OPTION )
+		);
+		if ( is_string( $existing ) ) {
+			$parts = explode( '|', $existing, 2 );
+			if ( isset( $parts[1] ) && (string) $parts[1] === (string) $owner ) {
+				// Compare-and-delete: only remove the row if it is still our exact value.
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Plugin-owned lock row; table name is core $wpdb->options.
+				$deleted = $wpdb->query(
+					$wpdb->prepare(
+						"DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
+						self::LOCK_OPTION,
+						$existing
+					)
+				);
+				if ( 1 === (int) $deleted ) {
+					wp_cache_delete( self::LOCK_OPTION, 'options' );
+				}
+			}
+		}
 	}
 
 	/**

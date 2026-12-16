@@ -429,24 +429,44 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 					}
 					$items[] = array(
 						'id'    => isset( $row['id'] ) ? absint( $row['id'] ) : 0,
-						'title' => isset( $row['title'] ) ? sanitize_text_field( wp_unslash( $row['title'] ) ) : '',
+						// The JSON payload was already unslashed above; do not unslash the title again (it would eat backslashes).
+						'title' => isset( $row['title'] ) ? sanitize_text_field( $row['title'] ) : '',
 					);
 				}
 			}
 		}
-		$skip_backup = ! empty( $_POST['skip_backup'] );
+		$op_id    = isset( $_POST['op_id'] ) ? sanitize_text_field( wp_unslash( $_POST['op_id'] ) ) : '';
+		$op_start = ! empty( $_POST['op_start'] );
 		// phpcs:enable WordPress.Security.NonceVerification.Missing
 
 		if ( empty( $items ) ) {
 			wp_send_json_error( __( 'Nothing to apply.', 'wp-genius' ) );
 		}
 
-		$backup = array( 'saved' => 0 );
-		if ( ! $skip_backup ) {
-			$backup = W2P_Album_Renamer::save_backup( $items );
+		$lock_owner = 'apply_' . ( '' !== $op_id ? $op_id : uniqid( '', true ) );
+		if ( ! W2P_Album_Renamer::acquire_lock( $lock_owner ) ) {
+			wp_send_json_error( __( 'Another rename operation is running. Please wait and retry.', 'wp-genius' ) );
 		}
 
-		$result = W2P_Album_Renamer::apply_titles( $items );
+		$backup = array( 'saved' => 0 );
+		$error  = '';
+		$result = array();
+
+		try {
+			// Every apply is backed up first; a backup failure aborts before any title changes.
+			$backup = W2P_Album_Renamer::save_backup( $items, $op_id, $op_start );
+			if ( is_wp_error( $backup ) ) {
+				$error = $backup->get_error_message();
+			} else {
+				$result = W2P_Album_Renamer::apply_titles( $items );
+			}
+		} finally {
+			W2P_Album_Renamer::release_lock( $lock_owner );
+		}
+
+		if ( '' !== $error ) {
+			wp_send_json_error( $error );
+		}
 
 		$result['backup'] = $backup;
 		wp_send_json_success( $result );
@@ -458,7 +478,16 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 	public function ajax_rename_rollback() {
 		$this->guard_rename_request();
 
-		$result = W2P_Album_Renamer::rollback();
+		$lock_owner = 'undo_' . uniqid( '', true );
+		if ( ! W2P_Album_Renamer::acquire_lock( $lock_owner ) ) {
+			wp_send_json_error( __( 'Another rename operation is running. Please wait and retry.', 'wp-genius' ) );
+		}
+
+		try {
+			$result = W2P_Album_Renamer::rollback();
+		} finally {
+			W2P_Album_Renamer::release_lock( $lock_owner );
+		}
 
 		if ( is_wp_error( $result ) ) {
 			wp_send_json_error( $result->get_error_message() );
@@ -532,6 +561,7 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 			'abs_path'    => $abs_path,
 			'title'       => isset( $_POST['title'] ) ? sanitize_text_field( wp_unslash( $_POST['title'] ) ) : '',
 			'number'      => isset( $_POST['number'] ) ? sanitize_text_field( wp_unslash( $_POST['number'] ) ) : '',
+			'serial'      => isset( $_POST['serial'] ) ? sanitize_text_field( wp_unslash( $_POST['serial'] ) ) : '',
 			'date'        => isset( $_POST['date'] ) ? sanitize_text_field( wp_unslash( $_POST['date'] ) ) : '',
 			'studio'      => isset( $_POST['studio'] ) ? sanitize_text_field( wp_unslash( $_POST['studio'] ) ) : '',
 			'human_names' => array_values( $human_names ),
@@ -553,7 +583,15 @@ class W2P_AlbumImporterModule extends W2P_Abstract_Module {
 			return false;
 		}
 
-		return W2P_Album_Importer::is_within( $path, W2P_Album_Importer::get_browse_root() );
+		if ( W2P_Album_Importer::is_within( $path, W2P_Album_Importer::get_browse_root() ) ) {
+			return true;
+		}
+
+		// A folder moved into `_已导入/` (or otherwise missing) fails realpath checks.
+		// Allow a non-existent path lexically inside the browse root so completed-album
+		// retries can still reach the idempotent "already imported / done" branch.
+		$root = rtrim( W2P_Album_Importer::get_browse_root(), '/' ) . '/';
+		return ! file_exists( $path ) && 0 === strpos( $path . '/', $root );
 	}
 
 	/**

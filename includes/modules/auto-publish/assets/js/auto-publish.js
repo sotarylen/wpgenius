@@ -125,8 +125,9 @@
                     const nextPost = response.data.next_post;
                     const postId = nextPost.id;
                     const title = nextPost.title;
+                    const version = nextPost.version || '';
 
-                    $('.progress-text').html(`<strong>${config.i18n.preparing} ${postId}:</strong> ${title}`);
+                    $('.progress-text').text(`${config.i18n.preparing} ${postId}: ${title}`);
 
                     // 2. Decide if we use Smart AUI
                     // Check if Smart AUI is available and enabled via params
@@ -135,9 +136,9 @@
                     let smartAuiNonce = (typeof w2pSmartAuiParams !== 'undefined') ? w2pSmartAuiParams.nonce : '';
 
                     if (window.W2P_SmartAUI_Progress && smartAuiNonce) {
-                        fetchAndProcessImages(postId, title, smartAuiNonce);
+                        fetchAndProcessImages(postId, title, smartAuiNonce, version);
                     } else {
-                        publishPost(postId, title);
+                        publishPost(postId, title, null, version);
                     }
                 } else if (response.success && (response.data.draft_count === 0 || !response.data.next_post)) {
                     finishAll();
@@ -152,7 +153,7 @@
         });
     }
 
-    function fetchAndProcessImages(postId, title, smartAuiNonce) {
+    function fetchAndProcessImages(postId, title, smartAuiNonce, version) {
         // Inject custom style if not exists
         if ($('#w2p-auto-publish-custom-style').length === 0) {
             $('head').append('<style id="w2p-auto-publish-custom-style">.w2p-auto-publish-hidden { display: none !important; visibility: hidden !important; }</style>');
@@ -173,7 +174,7 @@
                     // Check if Smart AUI logic is available
                     if (typeof W2P_SmartAUI_Progress === 'undefined') {
                         console.warn('Auto Publish: Smart AUI library not loaded, falling back to simple publish.');
-                        publishPost(postId, title);
+                        publishPost(postId, title, null, version);
                         return;
                     }
 
@@ -189,7 +190,7 @@
                     }
 
                     if (mediaItems.length > 0) {
-                        $('.progress-text').html(`<strong>${config.i18n.processing} ${postId}:</strong> ${title} (${mediaItems.length} images)`);
+                        $('.progress-text').text(`${config.i18n.processing} ${postId}: ${title} (${mediaItems.length} images)`);
 
                         W2P_SmartAUI_Progress.processId = 'auto_pub_' + postId + '_' + Date.now();
                         W2P_SmartAUI_Progress.isProcessing = true;
@@ -201,29 +202,31 @@
                         W2P_SmartAUI_Progress.processPostMedia(postId, content, mediaItems, function (processedContent) {
                             W2P_SmartAUI_Progress.hide();
                             $('#w2p-smart-aui-backdrop').removeClass('w2p-auto-publish-hidden');
-                            publishPost(postId, title, processedContent);
+                            publishPost(postId, title, processedContent, version);
                         });
                     } else {
-                        publishPost(postId, title);
+                        publishPost(postId, title, null, version);
                     }
                 } else {
-                    publishPost(postId, title);
+                    publishPost(postId, title, null, version);
                 }
             },
             error: function () {
-                publishPost(postId, title);
+                publishPost(postId, title, null, version);
             }
         });
     }
 
-    function publishPost(postId, title, processedContent) {
+    function publishPost(postId, title, processedContent, version) {
         if (!isRunning) return;
 
-        $('.progress-text').html(`<strong>${config.i18n.publishing} ${postId}:</strong> ${title}`);
+        $('.progress-text').text(`${config.i18n.publishing} ${postId}: ${title}`);
 
         const postData = {
             action: 'w2p_auto_publish_process',
             nonce: config.nonce,
+            post_id: postId,
+            version: version || '',
             exclude: failedPostIds
         };
 
@@ -253,14 +256,20 @@
                     handlePublishError(postId, response.data);
                 }
             },
-            error: function () {
-                handlePublishError(postId, config.i18n.connection_error);
+            error: function (xhr) {
+                let msg = config.i18n.connection_error;
+                if (xhr && xhr.responseJSON && xhr.responseJSON.data) {
+                    const data = xhr.responseJSON.data;
+                    msg = (data && data.message) ? data.message : (typeof data === 'string' ? data : msg);
+                }
+                handlePublishError(postId, msg);
             }
         });
     }
 
     function handlePublishError(postId, msg) {
-        $('.progress-text').html(`<span class="w2p-error">${config.i18n.error_prefix} ${postId}: ${msg}</span>`);
+        const message = typeof msg === 'string' ? msg : ((msg && msg.message) ? msg.message : '');
+        $('.progress-text').text(`${config.i18n.error_prefix} ${postId}: ${message}`);
         failedPostIds.push(postId);
         processedCount++;
         setTimeout(processNext, 1000);
