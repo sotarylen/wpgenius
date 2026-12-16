@@ -296,8 +296,8 @@
                         this.stats.processed++;
                         this.stats.affected += count;
                         var $row = $('#w2p-post-' + id);
-                        var statusClass = count > 0 ? 'success' : 'pending';
-                        var statusText = count > 0 ? 'Success' : 'No Links';
+                        var statusClass = count < 0 ? 'error' : (count > 0 ? 'success' : 'pending');
+                        var statusText = count < 0 ? 'Failed' : (count > 0 ? 'Success' : 'No Links');
                         $row.find('.status-cell').html('<span class="status-badge ' + statusClass + '">' + statusText + '</span>');
                     });
                 } else {

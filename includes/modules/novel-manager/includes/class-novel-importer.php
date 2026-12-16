@@ -142,11 +142,28 @@ class W2P_Novel_Importer {
 		}
 
 		$deleted_count = 0;
-		foreach ( $chapter_ids as $chap_id ) {
+		$total_ids     = count( $chapter_ids );
+		foreach ( $chapter_ids as $index => $chap_id ) {
 			$chap_id = absint( $chap_id );
 			if ( $chap_id > 0 ) {
-				// force_delete = true 跳过回收站彻底删除
-				wp_delete_post( $chap_id, true );
+				// force_delete = true 跳过回收站彻底删除；失败立即停止，避免把失败算成功。
+				$deleted = wp_delete_post( $chap_id, true );
+				if ( ! $deleted ) {
+					$remaining = array_map( 'absint', array_slice( $chapter_ids, (int) $index ) );
+					return new WP_Error(
+						'w2p_novel_truncate_failed',
+						sprintf(
+							/* translators: 1: chapter ID, 2: remaining chapter count. */
+							__( 'Failed to delete chapter #%1$d; truncation paused with %2$d chapter(s) remaining.', 'wp-genius' ),
+							$chap_id,
+							count( $remaining )
+						),
+						array(
+							'failed_id'     => $chap_id,
+							'remaining_ids' => $remaining,
+						)
+					);
+				}
 				++$deleted_count;
 
 				if ( 0 === $deleted_count % 50 ) {
@@ -1040,9 +1057,12 @@ class W2P_Novel_Importer {
 				}
 			}
 
-			// 如果指定清空重导策略，执行安全彻底清空旧章节
+			// 如果指定清空重导策略，执行安全彻底清空旧章节（删除失败则中止重导）
 			if ( 'truncate' === $import_strategy ) {
-				self::truncate_novel_chapters( $novel_id );
+				$truncated = self::truncate_novel_chapters( $novel_id );
+				if ( is_wp_error( $truncated ) ) {
+					return $truncated;
+				}
 			}
 		} else {
 			$novel_id = wp_insert_post(

@@ -1079,6 +1079,9 @@ class W2P_NovelManagerModule extends W2P_Abstract_Module {
 		}
 
 		$count = W2P_Novel_Importer::truncate_novel_chapters( $novel_id );
+		if ( is_wp_error( $count ) ) {
+			wp_send_json_error( $count->get_error_message() );
+		}
 
 		wp_send_json_success(
 			array(

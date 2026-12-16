@@ -216,24 +216,34 @@ class SystemHealthCleanupService {
 	 * Remove links from images in a post
 	 */
 	public function remove_image_links_from_post( $post_id ) {
-		$content = get_post_field( 'post_content', $post_id );
+		$post_id = absint( $post_id );
+		$post    = $post_id ? get_post( $post_id ) : null;
+		if ( ! $post || 'post' !== $post->post_type ) {
+			return -1; // Invalid ID: caller surfaces an explicit error.
+		}
+		$content = (string) $post->post_content;
 
 		// Replace <a ...>\s*<img ...>\s*</a> with just the img tag content
 		// Uses \s+ for robust whitespace matching
 		$pattern     = '/<a\s+[^>]*>\s*(<img\s+[^>]*>)\s*<\/a>/is';
 		$new_content = preg_replace( $pattern, '$1', $content );
 
-		if ( $new_content !== $content ) {
-			$wpdb_update = wp_update_post(
-				array(
-					'ID'           => $post_id,
-					'post_content' => $new_content,
-				)
-			);
-			return ! is_wp_error( $wpdb_update ) ? 1 : 0;
+		if ( null === $new_content || $new_content === $content ) {
+			return 0;
 		}
 
-		return 0;
+		$updated = wp_update_post(
+			array(
+				'ID'           => $post_id,
+				'post_content' => wp_slash( $new_content ),
+			),
+			true
+		);
+		if ( is_wp_error( $updated ) || ! $updated ) {
+			return -1;
+		}
+
+		return 1;
 	}
 
 	/**

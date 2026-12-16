@@ -574,6 +574,7 @@ function duplicate_post( $request ) {
 	$duplicate['post_content'] = $orig->post_content;
 	$duplicate['post_title'] = $orig->post_title;
 	$duplicate['post_excerpt'] = $orig->post_excerpt;
+	// Raw DB fields are unslashed; wp_insert_post expects slashed input (escape at the write boundary).
 	$duplicate['post_status'] = $orig->post_status;
 	$duplicate['comment_status'] = $orig->comment_status;
 	$duplicate['ping_status'] = $orig->ping_status;
@@ -703,10 +704,17 @@ function duplicate_post( $request ) {
 	// Sanitize post content
 	add_filter( 'wp_kses_allowed_html', __NAMESPACE__ . '\additional_kses', 10, 2 );
 	$duplicate['post_content'] = wp_slash( wp_kses_post( $duplicate['post_content'] ) ); 
+	$duplicate['post_title']   = wp_slash( $duplicate['post_title'] );
+	$duplicate['post_excerpt'] = wp_slash( $duplicate['post_excerpt'] );
 	remove_filter( 'wp_kses_allowed_html', __NAMESPACE__ . '\additional_kses', 10, 2 );
 
-	// Insert the post into the database
-	$duplicate_id = wp_insert_post( $duplicate );
+	// Insert the post into the database; never continue with a false/0/WP_Error ID.
+	$duplicate_id = wp_insert_post( $duplicate, true );
+	if ( is_wp_error( $duplicate_id ) || ! $duplicate_id ) {
+		return is_wp_error( $duplicate_id )
+			? $duplicate_id
+			: new \WP_Error( 'duplicate_insert_failed', esc_html__( 'Failed to create the duplicate post.', 'post-duplicator' ), array( 'status' => 500 ) );
+	}
 
 	// Handle featured image
 	if ( isset( $settings['featuredImageId'] ) ) {

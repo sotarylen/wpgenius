@@ -771,7 +771,7 @@ class W2P_FrontendEnhancementModule extends W2P_Abstract_Module {
 							wp_update_post(
 								array(
 									'ID'           => $post_id,
-									'post_content' => $new_content,
+									'post_content' => wp_slash( $new_content ),
 								)
 							);
 						}
