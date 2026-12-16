@@ -82,11 +82,26 @@ class W2P_Media_Audit_Service {
 		$base_dir = wp_upload_dir()['basedir'];
 
 		if ( '' !== $subdir ) {
+			// Reject any symlinked path segment (direct or ancestor) so scans cannot
+			// follow links outside the uploads tree or double-count aliases.
+			$probe = $base_dir;
+			foreach ( explode( '/', $subdir ) as $seg ) {
+				if ( '' === $seg || '.' === $seg ) {
+					continue;
+				}
+				$probe .= '/' . $seg;
+				if ( is_link( $probe ) ) {
+					return array( 'error' => __( 'Invalid directory', 'wp-genius' ) );
+				}
+			}
+
 			$dir_abs = $base_dir . '/' . $subdir;
 			if ( ! is_dir( $dir_abs ) ) {
 				return array( 'error' => __( 'Directory not found', 'wp-genius' ) );
 			}
-			$files = $this->get_image_files_in_dir( $dir_abs, $subdir );
+			$segments = array_values( array_filter( explode( '/', $subdir ) ) );
+			$depth    = max( 0, min( 2, 4 - count( $segments ) ) );
+			$files    = $this->get_image_files_bounded( $dir_abs, $subdir, $depth );
 		} else {
 			$files = $this->get_all_image_files( $base_dir );
 		}
@@ -144,6 +159,9 @@ class W2P_Media_Audit_Service {
 					continue;
 				}
 				$year_path = $base_dir . '/' . $year_entry;
+				if ( is_link( $year_path ) ) {
+					continue;
+				}
 				if ( is_dir( $year_path ) && preg_match( '/^\d{4}$/', $year_entry ) ) {
 					// 3. Month directories (MM)
 					$year_dh = @opendir( $year_path );
@@ -153,9 +171,12 @@ class W2P_Media_Audit_Service {
 								continue;
 							}
 							$month_path = $year_path . '/' . $month_entry;
+							if ( is_link( $month_path ) || ! is_dir( $month_path ) || ! preg_match( '/^\d{2}$/', $month_entry ) ) {
+								continue;
+							}
 							if ( is_dir( $month_path ) && preg_match( '/^\d{2}$/', $month_entry ) ) {
 								$sub_rel = $year_entry . '/' . $month_entry;
-								$m_files = $this->get_image_files_in_dir( $month_path, $sub_rel );
+								$m_files = $this->get_image_files_bounded( $month_path, $sub_rel, 2 );
 								foreach ( $m_files as $rel => $abs ) {
 									$files[ $rel ] = $abs;
 								}
@@ -171,6 +192,46 @@ class W2P_Media_Audit_Service {
 		// Keep order deterministic across batches
 		ksort( $files );
 		$this->file_list_cache = $files;
+		return $files;
+	}
+
+	/**
+	 * Get image files in a dated directory, recursively entering numeric
+	 * day/hour subdirectories (bounded depth) while skipping symlinks and
+	 * non-date folders.
+	 *
+	 * @param string $dir_abs Directory absolute path.
+	 * @param string $sub_rel Subpath relative to uploads.
+	 * @param int    $depth   Remaining numeric-subdir depth.
+	 * @return array rel_path => abs_path
+	 */
+	private function get_image_files_bounded( $dir_abs, $sub_rel, $depth ) {
+		$files = $this->get_image_files_in_dir( $dir_abs, $sub_rel );
+
+		if ( $depth <= 0 ) {
+			return $files;
+		}
+
+		$dh = @opendir( $dir_abs );
+		if ( ! $dh ) {
+			return $files;
+		}
+
+		while ( false !== ( $entry = readdir( $dh ) ) ) {
+			if ( '.' === $entry || '..' === $entry || ! preg_match( '/^\d{2}$/', $entry ) ) {
+				continue;
+			}
+			$child = $dir_abs . '/' . $entry;
+			if ( is_link( $child ) || ! is_dir( $child ) ) {
+				continue;
+			}
+			$child_rel = '' !== $sub_rel ? $sub_rel . '/' . $entry : $entry;
+			foreach ( $this->get_image_files_bounded( $child, $child_rel, $depth - 1 ) as $rel => $abs ) {
+				$files[ $rel ] = $abs;
+			}
+		}
+		closedir( $dh );
+
 		return $files;
 	}
 
@@ -193,6 +254,9 @@ class W2P_Media_Audit_Service {
 				continue;
 			}
 			$full_path = $dir_abs . '/' . $entry;
+			if ( is_link( $full_path ) ) {
+				continue;
+			}
 			// Skip subdirectories (e.g. source/ or nested folders)
 			if ( is_dir( $full_path ) ) {
 				continue;

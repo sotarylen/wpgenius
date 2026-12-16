@@ -79,7 +79,7 @@ class W2P_Media_Url_Fixer_Service {
 	public function check_prerequisites( $force_refresh = false ) {
 		global $wpdb;
 
-		$cache_key = 'w2p_fixer_prereq_check';
+		$cache_key = 'w2p_fixer_prereq_check_v2';
 		if ( ! $force_refresh ) {
 			$cached = get_transient( $cache_key );
 			if ( is_array( $cached ) && isset( $cached['passed'] ) ) {
@@ -113,74 +113,12 @@ class W2P_Media_Url_Fixer_Service {
 			}
 		}
 
-		// 2. Fast check for local media files in wp-content/uploads/ (focused on YYYY/MM media dirs)
+		// 2. Fast check for local media files in wp-content/uploads/ (root + YYYY/MM(/DD(/HH)) bounded scan).
 		$upload_dir         = wp_upload_dir();
 		$basedir            = $upload_dir['basedir'];
-		$local_files_found  = 0;
-		$sample_local_files = array();
-		$ignore_folders     = array( 'fonts', 'smile_fonts', 'elementor', 'js_composer', 'w2p-audit-index', 'wc-logs', 'woocommerce_uploads', 'dynamic_avia' );
-
-		if ( is_dir( $basedir ) ) {
-			$exts       = array( 'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp' );
-			$dir_handle = @opendir( $basedir );
-			if ( $dir_handle ) {
-				while ( false !== ( $entry = readdir( $dir_handle ) ) ) {
-					if ( '.' === $entry || '..' === $entry || in_array( $entry, $ignore_folders, true ) ) {
-						continue;
-					}
-					$full = $basedir . '/' . $entry;
-					if ( is_file( $full ) ) {
-						$ext = strtolower( (string) pathinfo( $full, PATHINFO_EXTENSION ) );
-						if ( in_array( $ext, $exts, true ) ) {
-							++$local_files_found;
-							$sample_local_files[] = $entry;
-							break;
-						}
-					} elseif ( is_dir( $full ) && preg_match( '/^\d{4}$/', $entry ) ) {
-						// Match Year directory (e.g., 2024, 2025, 2026)
-						$sub_handle = @opendir( $full );
-						if ( $sub_handle ) {
-							while ( false !== ( $sub_entry = readdir( $sub_handle ) ) ) {
-								if ( '.' === $sub_entry || '..' === $sub_entry ) {
-									continue;
-								}
-								$sub_full = $full . '/' . $sub_entry;
-								if ( is_file( $sub_full ) ) {
-									$ext = strtolower( (string) pathinfo( $sub_full, PATHINFO_EXTENSION ) );
-									if ( in_array( $ext, $exts, true ) ) {
-										++$local_files_found;
-										$sample_local_files[] = $entry . '/' . $sub_entry;
-										break 2;
-									}
-								} elseif ( is_dir( $sub_full ) ) {
-									// Month directory (e.g. 01, 08, etc.)
-									$sub2_handle = @opendir( $sub_full );
-									if ( $sub2_handle ) {
-										while ( false !== ( $sub2_entry = readdir( $sub2_handle ) ) ) {
-											if ( '.' === $sub2_entry || '..' === $sub2_entry ) {
-												continue;
-											}
-											$sub2_full = $sub_full . '/' . $sub2_entry;
-											if ( is_file( $sub2_full ) ) {
-												$ext = strtolower( (string) pathinfo( $sub2_full, PATHINFO_EXTENSION ) );
-												if ( in_array( $ext, $exts, true ) ) {
-													++$local_files_found;
-													$sample_local_files[] = $entry . '/' . $sub_entry . '/' . $sub2_entry;
-													break 3;
-												}
-											}
-										}
-										closedir( $sub2_handle );
-									}
-								}
-							}
-							closedir( $sub_handle );
-						}
-					}
-				}
-				closedir( $dir_handle );
-			}
-		}
+		$local_scan         = $this->scan_local_media_files( $basedir );
+		$local_files_found  = $local_scan['count'];
+		$sample_local_files = $local_scan['samples'];
 
 		$messages = array();
 		if ( $not_offloaded > 0 ) {
@@ -196,7 +134,6 @@ class W2P_Media_Url_Fixer_Service {
 		}
 
 		$passed = ( $not_offloaded === 0 && $local_files_found === 0 );
-
 		$result = array(
 			'passed'              => $passed,
 			'not_offloaded_count' => $not_offloaded,
@@ -208,6 +145,118 @@ class W2P_Media_Url_Fixer_Service {
 		set_transient( $cache_key, $result, 600 );
 
 		return $result;
+	}
+
+	/**
+	 * Scan uploads for leftover local media in bounded date dirs:
+	 * root files + YYYY/MM direct + YYYY/MM/DD + YYYY/MM/DD/HH.
+	 * Symlinks and non-date subdirs are skipped; count is capped for safety.
+	 *
+	 * @param string $basedir Uploads base dir.
+	 * @return array{count:int,samples:string[]}
+	 */
+	private function scan_local_media_files( $basedir ) {
+		$exts  = array( 'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp' );
+		$found = array();
+		$count = 0;
+		$cap   = 100;
+
+		if ( ! is_dir( $basedir ) ) {
+			return array(
+				'count'   => 0,
+				'samples' => array(),
+			);
+		}
+
+		$record = function ( $abs, $rel ) use ( &$found, &$count, $cap, $exts ) {
+			if ( $count >= $cap ) {
+				return;
+			}
+			$ext = strtolower( (string) pathinfo( $abs, PATHINFO_EXTENSION ) );
+			if ( in_array( $ext, $exts, true ) ) {
+				++$count;
+				if ( count( $found ) < 10 ) {
+					$found[] = $rel;
+				}
+			}
+		};
+
+		$walk = function ( $dir, $rel, $depth ) use ( &$walk, $record, $basedir, $cap, &$count ) {
+			$dh = @opendir( $dir );
+			if ( ! $dh ) {
+				return;
+			}
+			while ( false !== ( $entry = readdir( $dh ) ) ) {
+				if ( '.' === $entry || '..' === $entry || $count >= $cap ) {
+					continue;
+				}
+				$full = $dir . '/' . $entry;
+				if ( is_link( $full ) ) {
+					continue;
+				}
+				$child_rel = '' !== $rel ? $rel . '/' . $entry : $entry;
+				if ( is_file( $full ) ) {
+					$record( $full, $child_rel );
+				} elseif ( is_dir( $full ) && $depth > 0 && preg_match( '/^\d{2}$/', $entry ) ) {
+					$walk( $full, $child_rel, $depth - 1 );
+				}
+			}
+			closedir( $dh );
+		};
+
+		// Root files.
+		$dh = @opendir( $basedir );
+		if ( $dh ) {
+			while ( false !== ( $entry = readdir( $dh ) ) ) {
+				if ( '.' === $entry || '..' === $entry ) {
+					continue;
+				}
+				$full = $basedir . '/' . $entry;
+				if ( ! is_link( $full ) && is_file( $full ) ) {
+					$record( $full, $entry );
+				}
+			}
+			closedir( $dh );
+		}
+
+		// Year -> month -> day -> hour (bounded numeric dirs only).
+		$dh = @opendir( $basedir );
+		if ( $dh ) {
+			while ( false !== ( $entry = readdir( $dh ) ) ) {
+				if ( '.' === $entry || '..' === $entry || $count >= $cap ) {
+					continue;
+				}
+				if ( ! preg_match( '/^\d{4}$/', $entry ) ) {
+					continue;
+				}
+				$year_dir = $basedir . '/' . $entry;
+				if ( is_link( $year_dir ) || ! is_dir( $year_dir ) ) {
+					continue;
+				}
+				$ydh = @opendir( $year_dir );
+				if ( ! $ydh ) {
+					continue;
+				}
+				while ( false !== ( $month_entry = readdir( $ydh ) ) ) {
+					if ( '.' === $month_entry || '..' === $month_entry || $count >= $cap ) {
+						continue;
+					}
+					$month_dir = $year_dir . '/' . $month_entry;
+					if ( ! preg_match( '/^\d{2}$/', $month_entry ) || is_link( $month_dir ) || ! is_dir( $month_dir ) ) {
+						continue;
+					}
+					// Month files + numeric day/hour children (depth 2).
+					$walk( $month_dir, $entry . '/' . $month_entry, 2 );
+				}
+				closedir( $ydh );
+			}
+			closedir( $dh );
+		}
+
+		return array(
+			'count'   => $count,
+			'samples' => $found,
+		);
 	}
 
 	/**
@@ -311,12 +360,15 @@ class W2P_Media_Url_Fixer_Service {
 	 * @return array { posts: array, last_id: int, count: int }
 	 */
 	public function scan_posts( $limit = 20, $last_id = 0, $include_revisions = false ) {
-		$post_ids = $this->get_pending_post_ids( $limit, $last_id, $include_revisions );
+		$effective_limit = max( 1, min( 100, (int) $limit ) );
+		$post_ids        = $this->get_pending_post_ids( $effective_limit, $last_id, $include_revisions );
 		if ( empty( $post_ids ) ) {
 			return array(
-				'posts'   => array(),
-				'last_id' => 0,
-				'count'   => 0,
+				'posts'    => array(),
+				'last_id'  => 0,
+				'count'    => 0,
+				'scanned'  => 0,
+				'has_more' => false,
 			);
 		}
 
@@ -359,10 +411,17 @@ class W2P_Media_Url_Fixer_Service {
 			);
 		}
 
+		// has_more is based on the RAW pending rows, not on filtered results:
+		// a full page of posts with zero fixable URLs still has older pages.
+		$has_more = ( count( (array) $post_ids ) >= $effective_limit ) && $min_post_id > 0
+			&& ( 0 === $last_id || $min_post_id < $last_id );
+
 		return array(
-			'posts'   => $results,
-			'last_id' => $min_post_id,
-			'count'   => count( $results ),
+			'posts'    => $results,
+			'last_id'  => $min_post_id,
+			'count'    => count( $results ),
+			'scanned'  => count( (array) $post_ids ),
+			'has_more' => $has_more,
 		);
 	}
 

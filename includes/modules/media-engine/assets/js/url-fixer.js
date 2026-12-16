@@ -235,6 +235,7 @@
                         return p.fixable_count > 0;
                     });
 
+                    const prevLastId = self.scanLastId;
                     self.posts = self.posts.concat(items);
                     self.scanLastId = data.last_id || 0;
 
@@ -249,9 +250,17 @@
                     self.updateStatsDisplay();
                     self.renderRows(items);
 
-                    // Scan more batches if the database has more matching posts and limit not reached
-                    if (data.posts && data.posts.length >= self.batchSize && self.scanLastId > 0 && self.posts.length < self.scanLimit) {
+                    // Continue on the RAW scan result: a full page may contain zero fixable posts
+                    // while older pages still have fixable URLs.
+                    const hasMore = (typeof data.has_more !== 'undefined')
+                        ? !!data.has_more
+                        : !!data.last_id;
+                    const cursorOk = self.scanLastId > 0 && (prevLastId === 0 || self.scanLastId < prevLastId);
+
+                    if (hasMore && cursorOk && self.posts.length < self.scanLimit) {
                         setTimeout(function () { self.scanNextBatch(); }, 100);
+                    } else if (hasMore && !cursorOk) {
+                        self.finishScan(false, w2pMediaEngine.i18n.scanFailedMsg || 'Cursor did not advance.');
                     } else {
                         self.finishScan(false);
                     }
@@ -508,9 +517,29 @@
 
                     const data = response.data;
                     const posts = data.posts || [];
+                    const prevLastId = self.autoLastId;
                     self.autoLastId = data.last_id || 0;
+                    const hasMore = (typeof data.has_more !== 'undefined')
+                        ? !!data.has_more
+                        : !!data.last_id;
+                    const cursorOk = self.autoLastId > 0 && (prevLastId === 0 || self.autoLastId < prevLastId);
+                    if (hasMore && prevLastId > 0 && !cursorOk) {
+                        self.endAutoFix('error', w2pMediaEngine.i18n.scanFailed);
+                        return;
+                    }
 
                     if (posts.length === 0) {
+                        // Zero fixable in this page: keep scanning older pages when the raw scan says there are more.
+                        if (hasMore && cursorOk) {
+                            self.logTerminal(sprintf('Round %d: scanned page had no fixable URLs. Advancing cursor...', round));
+                            self.updateStatsDisplay();
+                            setTimeout(function () { self.autoFixRound(round + 1); }, 100);
+                            return;
+                        }
+                        if (hasMore && !cursorOk) {
+                            self.endAutoFix('error', w2pMediaEngine.i18n.scanFailed);
+                            return;
+                        }
                         self.endAutoFix('completed', w2pMediaEngine.i18n.fixerAutoComplete);
                         return;
                     }
@@ -522,9 +551,13 @@
                     });
 
                     if (fixablePostIds.length === 0) {
-                        self.logTerminal(sprintf('Round %d: %d posts scanned, no local URLs needing fix. Advancing cursor...', round, posts.length));
-                        self.updateStatsDisplay();
-                        setTimeout(function () { self.autoFixRound(round + 1); }, 100);
+                        if (hasMore && cursorOk) {
+                            self.logTerminal(sprintf('Round %d: %d posts scanned, no local URLs needing fix. Advancing cursor...', round, posts.length));
+                            self.updateStatsDisplay();
+                            setTimeout(function () { self.autoFixRound(round + 1); }, 100);
+                            return;
+                        }
+                        self.endAutoFix('completed', w2pMediaEngine.i18n.fixerAutoComplete);
                         return;
                     }
 

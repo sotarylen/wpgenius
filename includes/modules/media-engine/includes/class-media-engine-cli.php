@@ -260,7 +260,10 @@ class W2P_Media_Engine_CLI {
 	 * : Number of posts to process per batch, default 50
 	 *
 	 * [--offset=<number>]
-	 * : Offset for scanning posts, default 0
+	 * : Starting cursor post ID (legacy alias of --last-id; only IDs lower than this are scanned), default 0
+	 *
+	 * [--last-id=<number>]
+	 * : Starting cursor post ID; the scan proceeds strictly downward by post ID
 	 *
 	 * [--id=<number>]
 	 * : Process a specific post ID
@@ -302,7 +305,7 @@ class W2P_Media_Engine_CLI {
 
 		$fixer             = new W2P_Media_Url_Fixer_Service();
 		$limit             = isset( $assoc_args['limit'] ) ? max( 1, (int) $assoc_args['limit'] ) : 50;
-		$offset            = isset( $assoc_args['offset'] ) ? max( 0, (int) $assoc_args['offset'] ) : 0;
+		$last_id           = isset( $assoc_args['last-id'] ) ? max( 0, (int) $assoc_args['last-id'] ) : ( isset( $assoc_args['offset'] ) ? max( 0, (int) $assoc_args['offset'] ) : 0 );
 		$post_id           = isset( $assoc_args['id'] ) ? (int) $assoc_args['id'] : null;
 		$dry_run           = isset( $assoc_args['dry-run'] );
 		$all               = isset( $assoc_args['all'] );
@@ -365,7 +368,7 @@ class W2P_Media_Engine_CLI {
 
 		do {
 			++$round;
-			$pending_ids = $fixer->get_pending_post_ids( $limit, $offset, $include_revisions );
+			$pending_ids = $fixer->get_pending_post_ids( $limit, $last_id, $include_revisions );
 			$count       = count( $pending_ids );
 
 			if ( 0 === $count ) {
@@ -377,8 +380,12 @@ class W2P_Media_Engine_CLI {
 				break;
 			}
 
-			/* translators: %1$d: round number. %2$d: batch size. %3$d: offset. */
-			WP_CLI::line( sprintf( __( '--- Round %1$d: Processing batch of %2$d posts (offset: %3$d) ---', 'wp-genius' ), $round, $count, $offset ) );
+			// Next cursor is the smallest ID of THIS raw batch (works in dry-run and write mode,
+			// and with sparse IDs): it strictly decreases, so every post is visited once.
+			$next_cursor = min( array_map( 'intval', $pending_ids ) );
+
+			/* translators: %1$d: round number. %2$d: batch size. %3$d: cursor post ID. */
+			WP_CLI::line( sprintf( __( '--- Round %1$d: Processing batch of %2$d posts (cursor ID: %3$d) ---', 'wp-genius' ), $round, $count, $last_id ) );
 			$batch_res = $fixer->fix_batch( $pending_ids, $dry_run );
 
 			$total_modified  += $batch_res['modified_posts'];
@@ -396,10 +403,14 @@ class W2P_Media_Engine_CLI {
 				)
 			);
 
-			// If in dry-run or not modifying, advance offset to avoid infinite loop
-			if ( $dry_run || 0 === $batch_res['modified_posts'] ) {
-				$offset += $count;
+			if ( $next_cursor <= 0 || ( $last_id > 0 && $next_cursor >= $last_id ) ) {
+				// Cursor did not strictly decrease: stop instead of re-reading the same rows.
+				if ( $all ) {
+					WP_CLI::warning( __( 'Cursor did not advance; stopping to avoid an endless loop.', 'wp-genius' ) );
+				}
+				break;
 			}
+			$last_id = $next_cursor;
 
 			// If not --all, stop after 1 batch
 			if ( ! $all ) {

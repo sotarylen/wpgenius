@@ -604,6 +604,15 @@
             const self = this;
             const prevCompleted = self.stats.completed || 0;
             const prevFailedTotal = self.stats.failedTotal || 0;
+            let settled = false;
+
+            const finish = function (response) {
+                if (settled) return;
+                settled = true;
+                if (typeof callback === 'function') {
+                    callback(response);
+                }
+            };
 
             return $.ajax({
                 url: w2pMediaEngine.ajax_url,
@@ -613,7 +622,7 @@
                     nonce: w2pMediaEngine.nonce
                 },
                 success: function (response) {
-                    if (response.success) {
+                    if (response && response.success) {
                         self.queue = response.data.attachments || [];
                         self.stats = {
                             total: self.queue.length,
@@ -630,11 +639,12 @@
                             self.stats.completed = prevCompleted;
                             self.stats.failedTotal = prevFailedTotal;
                         }
-
-                        if (typeof callback === 'function') {
-                            callback(response);
-                        }
                     }
+                    // Business failure (success:false) must also reach the caller so auto mode can retry/stop.
+                    finish(response && typeof response === 'object' ? response : { success: false, data: '' });
+                },
+                error: function (xhr, status, err) {
+                    finish({ success: false, data: (err || status || w2pMediaEngine.i18n.ajaxFailed), network_error: true });
                 }
             });
         },
