@@ -1035,6 +1035,9 @@ class W2P_Novel_Importer {
 				if ( is_wp_error( $updated ) ) {
 					return $updated;
 				}
+				if ( ! $updated ) {
+					return new WP_Error( 'w2p_novel_update_failed', __( 'Failed to update the novel post.', 'wp-genius' ) );
+				}
 			}
 
 			// 如果指定清空重导策略，执行安全彻底清空旧章节

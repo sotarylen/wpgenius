@@ -1068,6 +1068,9 @@ class W2P_Album_Importer {
 				if ( is_wp_error( $updated ) ) {
 					return $updated;
 				}
+				if ( ! $updated ) {
+					return new WP_Error( 'w2p_album_update_failed', __( 'Failed to update the album title.', 'wp-genius' ) );
+				}
 			}
 
 			self::apply_album_acf_fields( $exist, $payload );

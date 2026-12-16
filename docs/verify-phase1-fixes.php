@@ -390,5 +390,40 @@ $got = null;
 try { $ajax->ajax_process_publish(); } catch ( JsonExit $e ) { $got = $e; }
 check( 'auto-publish refuses non-draft bound post', $got && 409 === $got->status && 1 === count( $spy->calls ) );
 
+/* ---------------------------------------------------------------- 6. Phase-4 write fidelity / persistence */
+$slash_title   = 'Slash \\ "Q" title';
+$slash_content = "Line \\ path\nsecond <strong>line</strong>";
+$before_calls  = (int) ( $GLOBALS['insert_calls'] ?? 0 );
+$slash_res     = $importer->import_chapters_batch( 100, array( array( 'title' => $slash_title, 'content' => $slash_content ) ), 1, '', 0 );
+$new_id        = 9000 + (int) ( $GLOBALS['insert_calls'] ?? 0 );
+check(
+	'phase4 chapter insert preserves backslash/quotes through wp_slash',
+	! empty( $slash_res['success'] ) && 1 === $slash_res['created'] && isset( $GLOBALS['wp_posts'][ $new_id ] )
+		&& $GLOBALS['wp_posts'][ $new_id ]->post_title === $slash_title
+		&& $GLOBALS['wp_posts'][ $new_id ]->post_content === $slash_content,
+	json_encode( $slash_res ) . ' title=' . ( $GLOBALS['wp_posts'][ $new_id ]->post_title ?? 'n/a' )
+);
+
+wp_stub_post( 41, 'O41' );
+wp_stub_post( 42, 'O42' );
+W2P_Album_Renamer::save_backup( array( 41 => 'x', 42 => 'x' ), 'bkerr', true );
+W2P_Album_Renamer::apply_titles( array( 41 => 'N41', 42 => 'N42' ) );
+$GLOBALS['fail_update_ids']    = array( 42 );
+$GLOBALS['simulate_option_fail'] = true;
+$rb_err = W2P_Album_Renamer::rollback();
+$GLOBALS['simulate_option_fail'] = false;
+$GLOBALS['fail_update_ids']      = array();
+check(
+	'phase4 rollback reports backup_error when remaining snapshot cannot persist',
+	1 === (int) $rb_err['restored'] && 1 === (int) $rb_err['failed'] && ! empty( $rb_err['backup_error'] ),
+	json_encode( $rb_err )
+);
+$rb_retry = W2P_Album_Renamer::rollback();
+check(
+	'phase4 rollback retry restores remaining row and clears backup_error',
+	1 === (int) $rb_retry['restored'] && empty( $rb_retry['backup_error'] ) && 'O41' === get_post_field( 'post_title', 41 ) && 'O42' === get_post_field( 'post_title', 42 ) && false === get_option( W2P_Album_Renamer::BACKUP_OPTION ),
+	json_encode( $rb_retry )
+);
+
 echo "\n" . ( $failures ? "FAILED: $failures check(s)\n" : "ALL CHECKS PASSED\n" );
 exit( $failures ? 1 : 0 );
