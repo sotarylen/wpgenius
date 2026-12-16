@@ -210,8 +210,8 @@
                 }
             });
 
-            // Auto-play first video if only one video on page
-            if (allVideos.length === 1 && self.players.length === 1) {
+            // Auto-play first video if only one video on page and prevention is off
+            if (allVideos.length === 1 && self.players.length === 1 && !this.settings.video_autoplay_prevention) {
                 const firstPlayer = self.players[0];
                 firstPlayer.on('loadedmetadata', () => {
                     // Try to autoplay after a small delay

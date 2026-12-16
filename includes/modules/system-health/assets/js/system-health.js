@@ -245,7 +245,7 @@
 
                     $('#w2p-image-link-notice').fadeOut();
                     $('#w2p-image-link-execute-btn').hide();
-                    $('#w2p-image-link-stop-btn').show();
+                    $('#w2p-image-link-stop-btn').removeClass('w2p-hidden').show();
 
                     $('#w2p-image-link-scan-btn').prop('disabled', true);
                     $('#w2p-image-link-progress-wrapper').fadeIn();

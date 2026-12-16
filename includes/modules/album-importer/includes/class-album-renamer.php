@@ -158,7 +158,7 @@ class W2P_Album_Renamer {
 		$cursor      = max( 0, (int) $cursor );
 		$limit       = min( max( 1, (int) $limit ), self::MAX_PAGE );
 
-		$where  = "p.post_type = 'albums' AND p.ID > %d";
+		$where  = "p.post_type = 'albums' AND p.post_status <> 'trash' AND p.ID > %d";
 		$params = array( $cursor );
 
 		if ( $studio_term > 0 ) {
@@ -235,7 +235,7 @@ class W2P_Album_Renamer {
 		global $wpdb;
 
 		$studio_term = (int) $studio_term;
-		$where       = "post_type = 'albums'";
+		$where       = "post_type = 'albums' AND post_status <> 'trash'";
 		$params      = array();
 
 		if ( $studio_term > 0 ) {
@@ -658,7 +658,7 @@ class W2P_Album_Renamer {
 			"SELECT ID, post_title,
 			        (LENGTH(post_content) - LENGTH(REPLACE(post_content, '<img', ''))) / 4 AS img_count
 			 FROM {$wpdb->posts}
-			 WHERE post_type = 'albums' AND ID IN ({$ids_str})", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $ids_str 全部经 absint，无注入面；IN 列表无法用 prepare 占位。
+			 WHERE post_type = 'albums' AND post_status <> 'trash' AND ID IN ({$ids_str})", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $ids_str 全部经 absint，无注入面；IN 列表无法用 prepare 占位。
 			ARRAY_A
 		);
 
@@ -773,7 +773,7 @@ class W2P_Album_Renamer {
 		foreach ( $pairs as $id => $new_title ) {
 			$post = get_post( $id );
 
-			if ( ! $post || 'albums' !== $post->post_type ) {
+			if ( ! $post || 'albums' !== $post->post_type || 'trash' === $post->post_status ) {
 				$skipped[ $id ] = __( 'not an album', 'wp-genius' );
 				continue;
 			}
@@ -889,8 +889,8 @@ class W2P_Album_Renamer {
 			if ( array_key_exists( $id, $state['titles'] ) ) {
 				continue; // First seen title wins across batches/retries.
 			}
-			if ( 'albums' !== get_post_type( $id ) ) {
-				continue; // Only real albums enter the snapshot.
+			if ( 'albums' !== get_post_type( $id ) || 'trash' === get_post_status( $id ) ) {
+				continue; // Only live real albums enter the snapshot.
 			}
 			// Raw title (no display filters): keeps '' / whitespace / backslashes exactly as stored.
 			$state['titles'][ $id ] = (string) get_post_field( 'post_title', $id, 'raw' );

@@ -56,6 +56,7 @@ class W2P_Smart_AUI_Progress_Tracker {
 			'processed'   => 0,
 			'success'     => 0,
 			'failed'      => 0,
+			'skipped'     => 0,
 			'current_url' => '',
 			'start_time'  => time(),
 			'process_id'  => $this->process_id,
@@ -71,8 +72,19 @@ class W2P_Smart_AUI_Progress_Tracker {
 
 		++$this->progress_data['processed'];
 
-		if ( is_wp_error( $result ) ) {
+		$is_failed  = is_wp_error( $result );
+		$is_skipped = false;
+		if ( is_array( $result ) ) {
+			if ( ! empty( $result['failed'] ) || ! empty( $result['error'] ) || ! empty( $result['error_code'] ) ) {
+				$is_failed = true;
+			} elseif ( ! empty( $result['skipped'] ) ) {
+				$is_skipped = true;
+			}
+		}
+		if ( $is_failed ) {
 			++$this->progress_data['failed'];
+		} elseif ( $is_skipped ) {
+			++$this->progress_data['skipped'];
 		} else {
 			++$this->progress_data['success'];
 		}

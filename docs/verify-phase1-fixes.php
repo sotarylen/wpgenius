@@ -64,6 +64,7 @@ function wp_stub_post( $id, $title, $type = 'albums', $status = 'publish', $cont
 		'post_modified_gmt' => '2026-12-16 01:00:00',
 	);
 }
+function get_post_status( $id ) { return isset( $GLOBALS['wp_posts'][ $id ] ) ? $GLOBALS['wp_posts'][ $id ]->post_status : false; }
 function get_post( $id ) { return isset( $GLOBALS['wp_posts'][ $id ] ) ? $GLOBALS['wp_posts'][ $id ] : null; }
 function get_post_type( $id ) { return isset( $GLOBALS['wp_posts'][ $id ] ) ? $GLOBALS['wp_posts'][ $id ]->post_type : false; }
 function get_post_field( $field, $id ) { return isset( $GLOBALS['wp_posts'][ $id ] ) ? $GLOBALS['wp_posts'][ $id ]->$field : ''; }

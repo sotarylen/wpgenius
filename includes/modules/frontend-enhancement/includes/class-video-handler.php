@@ -36,11 +36,20 @@ class WPG_Video_Handler {
 			return $content;
 		}
 
-		$settings = get_option( 'w2p_frontend_enhancement_settings', array() );
+		$settings = get_option( 'w2p_settings', array() );
+		if ( isset( $settings['frontend_enhancement_tabs'] ) && is_array( $settings['frontend_enhancement_tabs'] ) ) {
+			$settings = array_merge( $settings, $settings['frontend_enhancement_tabs'] );
+		}
 
-		// Remove autoplay if enabled
+		// Remove the entire autoplay attribute (boolean/valued forms) from <video> open tags.
 		if ( ! empty( $settings['video_autoplay_prevention'] ) ) {
-			$content = preg_replace( '/(<video[^>]+)autoplay([^>]*>)/i', '$1$2', $content );
+			$content = preg_replace_callback(
+				'/<video\b[^>]*>/i',
+				static function ( $m ) {
+					return (string) preg_replace( '/\sautoplay(?:\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+))?/i', '', $m[0] );
+				},
+				$content
+			);
 		}
 
 		// Wrap videos in container for additional controls

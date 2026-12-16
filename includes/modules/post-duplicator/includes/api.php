@@ -846,8 +846,14 @@ function duplicate_post( $request ) {
 					continue;
 				}
 				
-				$meta_key = sanitize_key( $meta_item['key'] );
-				
+				// Preserve valid original meta keys exactly (including mixed case); only sanitize invalid input.
+				$raw_meta_key = (string) $meta_item['key'];
+				if ( preg_match( '/^[A-Za-z0-9_\-]+$/', $raw_meta_key ) && strlen( $raw_meta_key ) <= 255 ) {
+					$meta_key = $raw_meta_key;
+				} else {
+					$meta_key = sanitize_key( $raw_meta_key );
+				}
+
 				// Validate meta key is not empty and follows WordPress naming conventions
 				if ( empty( $meta_key ) || strlen( $meta_key ) > 255 ) {
 					continue; // Skip invalid meta keys
@@ -892,7 +898,7 @@ function duplicate_post( $request ) {
 					if ( $meta_item['isSerialized'] ) {
 						// It was originally serialized, so serialize it again
 						// Try to decode JSON first if it's a JSON string (from the modal)
-						$json_decoded = json_decode( $meta_value, true );
+						$json_decoded = json_decode( $meta_value, false );
 						if ( json_last_error() === JSON_ERROR_NONE ) {
 							$meta_value = maybe_serialize( $json_decoded );
 						} else {
@@ -903,10 +909,9 @@ function duplicate_post( $request ) {
 						// It was originally a JSON string (not serialized), so keep it as JSON
 						// Validate it's valid JSON - if valid, keep as-is to preserve exact format
 						// Only re-encode if necessary (e.g., if user modified it in the modal)
-						$json_decoded = json_decode( $meta_value, true );
+						// Decode without associative arrays so `{}` stays an object and numeric keys keep their JSON shape.
+						$json_decoded = json_decode( $meta_value, false );
 						if ( json_last_error() === JSON_ERROR_NONE ) {
-							// Valid JSON - re-encode to ensure it's properly formatted
-							// Use wp_json_encode which handles WordPress-specific encoding
 							$meta_value = wp_json_encode( $json_decoded );
 						} else {
 							// Invalid JSON, sanitize appropriately (may contain HTML)

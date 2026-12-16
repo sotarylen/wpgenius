@@ -789,7 +789,9 @@ jQuery(document).ready(function ($) {
 
                 // 如果为现有书籍的追加模式 (Append)，自动顺延起始序号与索引
                 if (currentTargetMode === 'existing' && currentImportStrategy === 'append' && selectedExistingNovel) {
-                    const baseOrder = selectedExistingNovel.total_chapters || 0;
+                    // Start after the highest EXISTING menu_order (sparse 1,5 -> next 6), not chapter count.
+                    const hasMax = selectedExistingNovel.max_order !== undefined && selectedExistingNovel.max_order !== null;
+                    const baseOrder = hasMax ? (parseInt(selectedExistingNovel.max_order, 10) || 0) : (parseInt(selectedExistingNovel.total_chapters, 10) || 0);
                     parsedChapters.forEach(function (chap, idx) {
                         chap.index = baseOrder + idx + 1;
                     });
@@ -846,14 +848,17 @@ jQuery(document).ready(function ($) {
         const volSet = new Set();
 
         parsedChapters.forEach(function (chap, idx) {
-            chap.index = idx + 1;
+            // Rendering must never rewrite the persisted order (append ordinals start after DB max).
+            const displayIndex = (chap.index !== undefined && chap.index !== null && chap.index !== '')
+                ? chap.index
+                : (idx + 1);
             const words = parseInt(chap.word_count, 10) || 0;
             totalWords += words;
             if (chap.volume) volSet.add(chap.volume);
 
             const tr = $('<tr></tr>').attr('data-idx', idx);
             tr.append('<td><input type="checkbox" class="w2p-chap-checkbox" value="' + idx + '"></td>');
-            tr.append('<td>' + chap.index + '</td>');
+            tr.append('<td>' + displayIndex + '</td>');
             tr.append('<td><input type="text" class="w2p-edit-index-input" data-idx="' + idx + '" value="' + escAttr(chap.chapter_index) + '"></td>');
             tr.append('<td><input type="text" class="w2p-edit-vol-input" data-idx="' + idx + '" value="' + escAttr(chap.volume) + '"></td>');
             tr.append('<td><input type="text" class="w2p-edit-title-input" data-idx="' + idx + '" value="' + escAttr(chap.title) + '"></td>');
@@ -1580,6 +1585,7 @@ jQuery(document).ready(function ($) {
             $('#w2p_novel_new_tag').val('');
         }
 
+        const isAppendExisting = currentTargetMode === 'existing' && selectedExistingNovel && currentImportStrategy === 'append';
         const novelData = {
             action: 'w2p_novel_create_novel',
             nonce: params.importNonce,
@@ -1587,15 +1593,20 @@ jQuery(document).ready(function ($) {
             novel_id: currentTargetMode === 'existing' && selectedExistingNovel ? selectedExistingNovel.id : 0,
             existing_id: currentTargetMode === 'existing' && selectedExistingNovel ? selectedExistingNovel.id : 0,
             import_strategy: currentTargetMode === 'existing' ? currentImportStrategy : 'new',
-            novel_status: $('#w2p_novel_status').val() || '已完结',
-            content: $('#w2p_novel_intro').val(),
-            category_ids: $('#w2p_novel_category').val() ? [$('#w2p_novel_category').val()] : [],
-            tags: selectedNovelTags,
-            author_name: $.trim($('#w2p_novel_author').val()),
-            cover_id: $('#w2p_novel_cover_id').val(),
             task_id: activeTaskId || $('#w2p_current_task_id').val(),
             total_chapters: parsedChapters.length
         };
+        // Appending chapters must not overwrite the existing book's status/category/tags/author/cover.
+        if (!isAppendExisting) {
+            Object.assign(novelData, {
+                novel_status: $('#w2p_novel_status').val() || '已完结',
+                content: $('#w2p_novel_intro').val(),
+                category_ids: $('#w2p_novel_category').val() ? [$('#w2p_novel_category').val()] : [],
+                tags: selectedNovelTags,
+                author_name: $.trim($('#w2p_novel_author').val()),
+                cover_id: $('#w2p_novel_cover_id').val()
+            });
+        }
 
         const progressContainer = $('#w2p-import-progress-container');
         const progressStatus = $('#w2p-import-progress-status');

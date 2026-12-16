@@ -930,15 +930,20 @@ class W2P_Novel_Importer {
 
 		$total_words = 0;
 		$volumes_map = array();
-		// 熔断与切碎风险检测 (Safety Breaker)
+		// 熔断与切碎风险检测 (Safety Breaker)：先累计总字数与卷集合，再求平均。
 		$count_chapters = count( $chapters );
 		$short_chaps    = 0;
-		$avg_words      = $count_chapters > 0 ? ( $total_words / $count_chapters ) : 0;
 		foreach ( $chapters as $c ) {
-			if ( isset( $c['word_count'] ) && $c['word_count'] < 30 ) {
+			$wc           = isset( $c['word_count'] ) ? (int) $c['word_count'] : 0;
+			$total_words += $wc;
+			if ( ! empty( $c['volume'] ) ) {
+				$volumes_map[ (string) $c['volume'] ] = true;
+			}
+			if ( $wc < 30 ) {
 				++$short_chaps;
 			}
 		}
+		$avg_words = $count_chapters > 0 ? ( $total_words / $count_chapters ) : 0;
 
 		$safety_warning = null;
 		if ( $count_chapters >= 10 && ( $avg_words < 80 || ( $short_chaps / $count_chapters ) > 0.4 ) ) {
@@ -1034,26 +1039,30 @@ class W2P_Novel_Importer {
 		// 检查是否传入了已有 novel_id
 		$existing_id     = ! empty( $novel_data['novel_id'] ) ? absint( $novel_data['novel_id'] ) : 0;
 		$import_strategy = ! empty( $novel_data['import_strategy'] ) ? sanitize_key( $novel_data['import_strategy'] ) : 'append';
+		$is_existing     = ( $existing_id > 0 && get_post_type( $existing_id ) === 'novel' );
+		$is_append       = ( $is_existing && 'append' === $import_strategy );
 
-		if ( $existing_id > 0 && get_post_type( $existing_id ) === 'novel' ) {
+		if ( $is_existing ) {
 			$novel_id = $existing_id;
 
-			// 如果前端显式提供了标题或简介，才更新小说主体文章（先更新成功，再清空旧章节）
-			$update_args = array( 'ID' => $novel_id );
-			if ( ! empty( $title ) && $title !== get_the_title( $novel_id ) ) {
-				$update_args['post_title'] = wp_slash( $title );
-			}
-			if ( ! empty( $intro ) ) {
-				$update_args['post_excerpt'] = wp_slash( $intro );
-				$update_args['post_content'] = wp_slash( $intro );
-			}
-			if ( count( $update_args ) > 1 ) {
-				$updated = wp_update_post( $update_args, true );
-				if ( is_wp_error( $updated ) ) {
-					return $updated;
+			// Append only adds chapters: do not rewrite the book's title/intro/metadata.
+			if ( ! $is_append ) {
+				$update_args = array( 'ID' => $novel_id );
+				if ( ! empty( $title ) && $title !== get_the_title( $novel_id ) ) {
+					$update_args['post_title'] = wp_slash( $title );
 				}
-				if ( ! $updated ) {
-					return new WP_Error( 'w2p_novel_update_failed', __( 'Failed to update the novel post.', 'wp-genius' ) );
+				if ( ! empty( $intro ) ) {
+					$update_args['post_excerpt'] = wp_slash( $intro );
+					$update_args['post_content'] = wp_slash( $intro );
+				}
+				if ( count( $update_args ) > 1 ) {
+					$updated = wp_update_post( $update_args, true );
+					if ( is_wp_error( $updated ) ) {
+						return $updated;
+					}
+					if ( ! $updated ) {
+						return new WP_Error( 'w2p_novel_update_failed', __( 'Failed to update the novel post.', 'wp-genius' ) );
+					}
 				}
 			}
 
@@ -1088,14 +1097,16 @@ class W2P_Novel_Importer {
 			update_field( 'book_id', (string) $novel_id, $novel_id );
 		}
 
-		// 2. 设置自定义字段 Status (默认为 '已完结')
-		update_post_meta( $novel_id, 'Status', $novel_status );
-		if ( function_exists( 'update_field' ) ) {
-			update_field( 'Status', $novel_status, $novel_id );
+		// 2. 设置自定义字段 Status (默认为 '已完结')；追加模式保留原书资料
+		if ( ! $is_append ) {
+			update_post_meta( $novel_id, 'Status', $novel_status );
+			if ( function_exists( 'update_field' ) ) {
+				update_field( 'Status', $novel_status, $novel_id );
+			}
 		}
 
 		// 3. 设置分类 (category)
-		if ( isset( $novel_data['category_ids'] ) ) {
+		if ( ! $is_append && isset( $novel_data['category_ids'] ) ) {
 			$cat_ids = is_array( $novel_data['category_ids'] ) ? array_map( 'absint', $novel_data['category_ids'] ) : array( absint( $novel_data['category_ids'] ) );
 			$cat_ids = array_filter( $cat_ids );
 			if ( ! empty( $cat_ids ) ) {
@@ -1103,14 +1114,14 @@ class W2P_Novel_Importer {
 			}
 		}
 
-		// 4. 设置标签 (post_tag) - 支持标签名数组或 ID 数组
-		if ( ! empty( $novel_data['tags'] ) ) {
+		// 4. 设置标签 (post_tag) - 支持标签名数组或 ID 数组；追加模式不改
+		if ( ! $is_append && ! empty( $novel_data['tags'] ) ) {
 			$tags = is_array( $novel_data['tags'] ) ? $novel_data['tags'] : explode( ',', (string) $novel_data['tags'] );
 			$tags = array_filter( array_map( 'trim', $tags ) );
 			if ( ! empty( $tags ) ) {
 				wp_set_post_tags( $novel_id, $tags, false );
 			}
-		} elseif ( ! empty( $novel_data['tag_ids'] ) ) {
+		} elseif ( ! $is_append && ! empty( $novel_data['tag_ids'] ) ) {
 			$tag_ids = is_array( $novel_data['tag_ids'] ) ? array_map( 'absint', $novel_data['tag_ids'] ) : array( absint( $novel_data['tag_ids'] ) );
 			$tag_ids = array_filter( $tag_ids );
 			if ( ! empty( $tag_ids ) ) {
@@ -1119,7 +1130,7 @@ class W2P_Novel_Importer {
 		}
 
 		// 5. 设置人物 (humans) - 支持中英文逗号多作者，存在复用，不存在新建
-		$author_raw = ! empty( $novel_data['author_name'] ) ? sanitize_text_field( $novel_data['author_name'] ) : '';
+		$author_raw = ( ! $is_append && ! empty( $novel_data['author_name'] ) ) ? sanitize_text_field( $novel_data['author_name'] ) : '';
 		if ( ! empty( $author_raw ) ) {
 			$author_names = preg_split( '/[,，]/u', $author_raw );
 			$human_ids    = array();
@@ -1148,8 +1159,8 @@ class W2P_Novel_Importer {
 			}
 		}
 
-		// 6. 设置封面 (特色图片)
-		if ( $cover_id > 0 ) {
+		// 6. 设置封面 (特色图片)；追加模式保留原封面
+		if ( ! $is_append && $cover_id > 0 ) {
 			set_post_thumbnail( $novel_id, $cover_id );
 		}
 
@@ -1237,6 +1248,19 @@ class W2P_Novel_Importer {
 		$fail_message  = '';
 		$current_time  = current_time( 'mysql' );
 
+		// Append/import orders must start after the highest existing chapter menu_order,
+		// regardless of what ordinal the client sent.
+		global $wpdb;
+		$base_order = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COALESCE(MAX(p.menu_order), 0)
+				 FROM {$wpdb->posts} p
+				 INNER JOIN {$wpdb->postmeta} pm ON pm.post_id = p.ID AND pm.meta_key = 'related_novel_id'
+				 WHERE p.post_type = 'chapter' AND pm.meta_value = %s",
+				(string) $novel_id
+			)
+		);
+
 		add_filter( 'smart_aui_skip_post_processing', '__return_true' );
 		try {
 			foreach ( $chapters as $chap ) {
@@ -1244,7 +1268,7 @@ class W2P_Novel_Importer {
 				$content       = ! empty( $chap['content'] ) ? wp_kses_post( $chap['content'] ) : '';
 				$volume        = ! empty( $chap['volume'] ) ? sanitize_text_field( $chap['volume'] ) : '正文';
 				$chapter_index = ! empty( $chap['chapter_index'] ) ? sanitize_text_field( $chap['chapter_index'] ) : '';
-				$menu_order    = isset( $chap['index'] ) ? intval( $chap['index'] ) : 0;
+				$menu_order    = $base_order + $created_count + 1;
 
 				if ( empty( $title ) ) {
 					++$failed_count;
