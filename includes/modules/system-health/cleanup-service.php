@@ -95,9 +95,51 @@ class SystemHealthCleanupService {
 	 */
 	public function clean_transients() {
 		global $wpdb;
-		// Standard SQL way to bulk clear transients
-		$count = $wpdb->query( "DELETE FROM $wpdb->options WHERE option_name LIKE '_transient_%' OR option_name LIKE '_site_transient_%'" );
-		return (int) $count;
+
+		// Only clean EXPIRED transients: claim each expired timeout row atomically
+		// (so an unexpired/renewed timeout or a persistent lock is never touched),
+		// then remove its paired value row.
+		$now  = time();
+		$rows = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT option_name FROM {$wpdb->options}
+				 WHERE (option_name LIKE %s OR option_name LIKE %s)
+				 AND CAST(option_value AS UNSIGNED) > 0
+				 AND CAST(option_value AS UNSIGNED) < %d",
+				$wpdb->esc_like( '_transient_timeout_' ) . '%',
+				$wpdb->esc_like( '_site_transient_timeout_' ) . '%',
+				$now
+			)
+		);
+		if ( empty( $rows ) ) {
+			return 0;
+		}
+
+		$count = 0;
+		foreach ( (array) $rows as $timeout_name ) {
+			$site       = ( 0 === strpos( $timeout_name, '_site_transient_timeout_' ) );
+			$base       = $site
+				? substr( $timeout_name, strlen( '_site_transient_timeout_' ) )
+				: substr( $timeout_name, strlen( '_transient_timeout_' ) );
+			$value_name = ( $site ? '_site_transient_' : '_transient_' ) . $base;
+
+			$claimed = (int) $wpdb->query(
+				$wpdb->prepare(
+					"DELETE FROM {$wpdb->options}
+					 WHERE option_name = %s
+					 AND CAST(option_value AS UNSIGNED) > 0
+					 AND CAST(option_value AS UNSIGNED) < %d",
+					$timeout_name,
+					$now
+				)
+			);
+			if ( 1 !== $claimed ) {
+				continue; // Renewed/deleted by another request: leave it alone.
+			}
+			$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name = %s", $value_name ) );
+			++$count;
+		}
+		return $count;
 	}
 
 	/**
@@ -317,15 +359,26 @@ class SystemHealthCleanupService {
 			foreach ( $chunks as $title_chunk ) {
 				$in_clause = implode( ',', $title_chunk );
 
-                // phpcs:disable WordPress.DB.PreparedSQL.NotPrepared -- $in_clause is built from titles escaped via $wpdb->prepare('%s'), and $post_statuses is hardcoded.
-				$sql_get_posts = "
-                    SELECT ID, post_title, post_name, post_date
-                    FROM $wpdb->posts
-                    WHERE post_title IN ($in_clause)
-                    AND post_type = 'post'
-                    AND post_status IN ($post_statuses)
-                    ORDER BY post_title ASC, post_date ASC
-                ";
+                // phpcs:disable WordPress.DB.PreparedSQL.NotPrepared -- $in_clause is built from titles escaped via $wpdb->prepare('%s'), and types/statuses are hardcoded/escaped fragments.
+				if ( $category_id > 0 ) {
+					$sql_get_posts = "SELECT DISTINCT p.ID, p.post_title, p.post_name, p.post_date
+						FROM $wpdb->posts p
+						INNER JOIN $wpdb->term_relationships tr ON (p.ID = tr.object_id)
+						INNER JOIN $wpdb->term_taxonomy tt ON (tr.term_taxonomy_id = tt.term_taxonomy_id)
+						WHERE p.post_title IN ($in_clause)
+						AND p.post_type IN ($post_types_sql)
+						AND p.post_status IN ($post_statuses)
+						AND tt.term_id = %d
+						ORDER BY p.post_title ASC, p.post_date ASC";
+					$sql_get_posts = $wpdb->prepare( $sql_get_posts, $category_id );
+				} else {
+					$sql_get_posts = "SELECT ID, post_title, post_name, post_date
+						FROM $wpdb->posts
+						WHERE post_title IN ($in_clause)
+						AND post_type IN ($post_types_sql)
+						AND post_status IN ($post_statuses)
+						ORDER BY post_title ASC, post_date ASC";
+				}
 
 				$posts = $wpdb->get_results( $sql_get_posts );
                 // phpcs:enable WordPress.DB.PreparedSQL.NotPrepared
