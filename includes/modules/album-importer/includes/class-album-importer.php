@@ -442,6 +442,7 @@ class W2P_Album_Importer {
 			'number_missing'       => ! empty( $parsed['number_missing'] ),
 			'no_sort_key'          => ! empty( $parsed['date_missing'] ) && ! empty( $parsed['number_missing'] ),
 			'number'               => $parsed['number'],
+			'serial'               => $parsed['serial'],
 			'models'               => $models_matched,
 			'models_new'           => $models_new,
 			'models_desc'          => $models_desc,
@@ -938,19 +939,82 @@ class W2P_Album_Importer {
 
 		$src_key = md5( $src_dir );
 
-		// 原子互斥：add_option 落在 option_name 的唯一键上，插入失败即说明已有并发在建。
-		// 只挡住「查重 + 建文章」这一小段（毫秒级），建完立刻释放，
-		// 因此不会影响中断后续跑（resume 路径照常走）。
-		// 没有它，两个标签页同时点导入会给同一目录各建一篇文章。
-		$lock = 'w2p_album_lock_' . substr( $src_key, 0, 24 );
-		if ( ! add_option( $lock, time(), '', 'no' ) ) {
+		// 原子互斥：直接 INSERT IGNORE 到 options 唯一键，带 60s 过期回收，进程被杀也能自愈。
+		$lock       = 'w2p_album_lock_' . substr( $src_key, 0, 24 );
+		$lock_token = self::acquire_option_lock( $lock, 60 );
+		if ( false === $lock_token ) {
 			return new WP_Error( 'w2p_album_locked', __( 'Another import of this directory is starting. Please retry in a moment.', 'wp-genius' ) );
 		}
 
 		try {
 			return self::create_album_persist( $src_dir, $src_key, $payload, $author_id );
 		} finally {
-			delete_option( $lock );
+			self::release_option_lock( $lock, $lock_token );
+		}
+	}
+
+	/**
+	 * Atomic option lock (INSERT IGNORE + timestamp expiry + CAS delete).
+	 *
+	 * @param string $name  Option name.
+	 * @param int    $ttl   Seconds before a stale lock may be reclaimed.
+	 * @return string|false Lock token on success, false when held elsewhere.
+	 */
+	private static function acquire_option_lock( $name, $ttl ) {
+		global $wpdb;
+
+		$now      = time();
+		$token    = $now . '|' . uniqid( '', true );
+		$existing = $wpdb->get_var(
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Plugin lock row in core options table.
+			$wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $name )
+		);
+		if ( is_string( $existing ) ) {
+			$parts = explode( '|', $existing, 2 );
+			if ( (int) $parts[0] >= $now - $ttl ) {
+				return false;
+			}
+			// Reclaim only if the exact stale value is still there.
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- See above.
+			$deleted = $wpdb->query(
+				$wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s", $name, $existing )
+			);
+			if ( 1 !== (int) $deleted ) {
+				return false;
+			}
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- See above.
+		$inserted = $wpdb->query(
+			$wpdb->prepare(
+				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+				$name,
+				$token
+			)
+		);
+		if ( 1 !== (int) $inserted ) {
+			return false;
+		}
+		wp_cache_delete( $name, 'options' );
+		return $token;
+	}
+
+	/**
+	 * Release an option lock only when the stored value is still our token.
+	 *
+	 * @param string $name  Option name.
+	 * @param string $token Token returned by acquire_option_lock().
+	 * @return void
+	 */
+	private static function release_option_lock( $name, $token ) {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Plugin lock row in core options table.
+		$deleted = $wpdb->query(
+			$wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s", $name, $token )
+		);
+		if ( 1 === (int) $deleted ) {
+			wp_cache_delete( $name, 'options' );
 		}
 	}
 
@@ -981,6 +1045,15 @@ class W2P_Album_Importer {
 				);
 			}
 
+			// Resume needs the source folder to still exist; otherwise "resume" would silently
+			// update metadata and report success while no remaining images can be imported.
+			if ( ! is_dir( $src_dir ) ) {
+				return new WP_Error(
+					'w2p_album_src_missing',
+					__( 'The source folder no longer exists; the interrupted import cannot be resumed.', 'wp-genius' )
+				);
+			}
+
 			// 续跑：把界面上可能改过的标题/编号/日期/工作室/模特一并写回去。
 			// 不写的话这条分支会「早退」，用户在列表里改的东西被静默丢弃。
 			$title = isset( $payload['title'] ) ? sanitize_text_field( (string) $payload['title'] ) : '';
@@ -996,7 +1069,6 @@ class W2P_Album_Importer {
 			self::apply_album_acf_fields( $exist, $payload );
 			self::apply_album_terms( $exist, $payload );
 
-			update_post_meta( $exist, self::META_STATE, 'importing' );
 			return $exist;
 		}
 
@@ -1057,11 +1129,11 @@ class W2P_Album_Importer {
 	}
 
 	/**
-	 * 写入图集的 ACF 字段（编号 / 发行日期 / 数量）。
+	 * 写入图集的 ACF 字段（编号 / 发行日期 / 系列 / 数量）。
 	 *
 	 * 抽出来供「新建」与「中断续跑」两条路径共用。日期归一化只在服务端做：
 	 * 界面给的是 `yyyy.mm.dd`，底库必须是无点 `Ymd`（带点写进去 ACF 会解析失败、回读变成当天）；
-	 * 非法日期直接跳过，绝不落脏值。
+	 * 非法日期直接跳过，绝不落脏值。系列是文本字段，空值同样跳过。
 	 *
 	 * @param int      $post_id     图集 post ID。
 	 * @param array    $payload     界面确认后的数据。
@@ -1070,12 +1142,16 @@ class W2P_Album_Importer {
 	private static function apply_album_acf_fields( $post_id, $payload, $image_count = null ) {
 		$number = isset( $payload['number'] ) ? preg_replace( '/[^0-9]/', '', (string) $payload['number'] ) : '';
 		$date   = self::normalize_date( isset( $payload['date'] ) ? $payload['date'] : '' );
+		$serial = isset( $payload['serial'] ) ? trim( (string) $payload['serial'] ) : '';
 
 		if ( '' !== $number ) {
 			update_field( 'album-numb', (int) $number, $post_id );
 		}
 		if ( '' !== $date ) {
 			update_field( 'album-pub', $date, $post_id );
+		}
+		if ( '' !== $serial ) {
+			update_field( 'album-serial', $serial, $post_id );
 		}
 		if ( null !== $image_count ) {
 			update_field( 'album-count', (int) $image_count, $post_id );
@@ -1148,23 +1224,46 @@ class W2P_Album_Importer {
 	 * @return array|WP_Error
 	 */
 	public static function import_image_batch( $album_id, $src_dir, $offset, $limit ) {
-		$batch_started = microtime( true );
-
 		$album_id = (int) $album_id;
 		if ( ! $album_id || 'albums' !== get_post_type( $album_id ) ) {
 			return new WP_Error( 'w2p_album_invalid', __( 'Invalid album ID.', 'wp-genius' ) );
 		}
 
-		$src_dir = self::sanitize_abs_path( $src_dir );
+		// One connection-scoped lock per album covers collect → import → sync → finalize.
+		// Concurrent retries of the same batch serialize: the second request reuses the
+		// attachments created by the first via META_SRC_FILE instead of inserting duplicates.
+		$locked = self::acquire_album_body_lock( $album_id );
+		if ( 1 !== $locked ) {
+			return new WP_Error( 'w2p_album_content_busy', __( 'Another import operation for this album is running. Retry in a moment.', 'wp-genius' ) );
+		}
+
+		try {
+			return self::import_image_batch_locked( $album_id, $src_dir, $offset, $limit );
+		} finally {
+			self::release_album_body_lock( $album_id );
+		}
+	}
+
+	/**
+	 * Locked batch implementation (caller holds the per-album lock).
+	 *
+	 * @param int    $album_id Album ID.
+	 * @param string $src_dir  Source directory.
+	 * @param int    $offset   Offset.
+	 * @param int    $limit    Batch size.
+	 * @return array|WP_Error
+	 */
+	private static function import_image_batch_locked( $album_id, $src_dir, $offset, $limit ) {
+		$batch_started = microtime( true );
+		$src_dir       = self::sanitize_abs_path( $src_dir );
 
 		// 源目录没了（导完被移进 _已导入/、或用户手工删了）：没法再收图。
-		// 若这一篇已经有附件，就当作「已经导完」直接收尾 —— 而不是把整行标成失败。
 		if ( '' === $src_dir || ! is_dir( $src_dir ) ) {
 			$existing = self::count_attachments( $album_id );
+			$state    = (string) get_post_meta( $album_id, self::META_STATE, true );
 
-			if ( $existing > 0 ) {
-				$finalized = self::finalize_album( $album_id );
-
+			// Only an already-finished album may report success without the source folder.
+			if ( $existing > 0 && 'done' === $state ) {
 				return array(
 					'album_id'    => $album_id,
 					'total'       => $existing,
@@ -1172,11 +1271,23 @@ class W2P_Album_Importer {
 					'next_offset' => $existing,
 					'done'        => true,
 					'failed'      => array(),
-					'finalized'   => is_array( $finalized ) ? $finalized : null,
+					'finalized'   => array(
+						'incomplete'  => false,
+						'attachments' => $existing,
+						'cover_id'    => (int) get_post_thumbnail_id( $album_id ),
+						'move'        => array(
+							'moved'   => false,
+							'path'    => '',
+							'message' => '',
+						),
+					),
 				);
 			}
 
-			return new WP_Error( 'w2p_album_src_invalid', __( 'Source directory is not valid.', 'wp-genius' ) );
+			return new WP_Error(
+				'w2p_album_src_missing',
+				__( 'The source folder is missing; the remaining images cannot be imported or verified. The album was left incomplete.', 'wp-genius' )
+			);
 		}
 
 		$images = self::collect_images( $src_dir );
@@ -1221,10 +1332,25 @@ class W2P_Album_Importer {
 			}
 		}
 
+		// Whole-album metadata gate: a previous batch may have created attachments whose
+		// metadata generation failed; never let this batch move the source while any remain.
+		$meta_missing = self::count_missing_metadata( $album_id );
+		if ( is_wp_error( $meta_missing ) ) {
+			return $meta_missing;
+		}
+		if ( $meta_missing > 0 ) {
+			$failed[] = array(
+				'file'    => '*',
+				/* translators: %d: number of attachments lacking metadata. */
+				'message' => sprintf( __( '%d attachment(s) are missing generated metadata; retry to regenerate them.', 'wp-genius' ), $meta_missing ),
+			);
+		}
+
 		// 正文统一由附件反推（见 sync_content 注释）：幂等、去重、丢批自愈，都在这一个方法里。
-		// 旧写法「本批 $img_lines 追加到 get_post_field() 的正文」有两个洞：
-		// ① 两个请求同时在飞时后到者整段覆盖；② 丢的那批只能等下次全量对齐才补得回来。
-		$sync = self::sync_content( $album_id );
+		$sync = self::sync_content_locked( $album_id );
+		if ( is_wp_error( $sync ) ) {
+			return $sync;
+		}
 
 		$next   = $offset + count( $slice );
 		$is_end = ( $next >= $total );
@@ -1247,7 +1373,26 @@ class W2P_Album_Importer {
 			 * 只要 done=false 就无限续跑——不跳过就是死循环。
 			 * 已入库的图靠幂等键本来就该在的都在，缺的那几张由用户手工补。
 			 */
-			$finalized = self::finalize_album( $album_id, empty( $failed ) ? $src_dir : false );
+			$fin = self::finalize_album_locked( $album_id, empty( $failed ) ? $src_dir : false );
+			if ( is_wp_error( $fin ) ) {
+				// Finalization errors must NOT be presented as success by the UI.
+				update_post_meta( $album_id, self::META_STATE, 'incomplete' );
+				$finalized = array(
+					'incomplete'      => true,
+					'error'           => $fin->get_error_message(),
+					'missing_content' => 0,
+					'missing_files'   => 0,
+					'attachments'     => 0,
+					'cover_id'        => 0,
+					'move'            => array(
+						'moved'   => false,
+						'path'    => '',
+						'message' => $fin->get_error_message(),
+					),
+				);
+			} else {
+				$finalized = $fin;
+			}
 		}
 
 		$elapsed_ms  = (int) round( ( microtime( true ) - $batch_started ) * 1000 );
@@ -1330,6 +1475,34 @@ class W2P_Album_Importer {
 		// 这是「客户端重发同一批」安全的根据 —— 最坏白跑一遍，不会重复入库。
 		$existing_id = self::find_attachment_by_source( $album_id, $source_path );
 		if ( $existing_id ) {
+			// A reused attachment must already have complete metadata; otherwise retry
+			// would keep "reusing" a record that can never get thumbnails/offload.
+			$meta = wp_get_attachment_metadata( $existing_id );
+			if ( empty( $meta ) || ! is_array( $meta ) || empty( $meta['file'] ) ) {
+				$attached_file = get_attached_file( $existing_id );
+				if ( ! $attached_file || ! file_exists( $attached_file ) ) {
+					return new WP_Error(
+						'w2p_album_reuse_no_file',
+						__( 'Existing attachment has no generated metadata and its local file is missing; cannot reuse safely.', 'wp-genius' )
+					);
+				}
+				$generated = wp_generate_attachment_metadata( $existing_id, $attached_file );
+				if ( is_wp_error( $generated ) || ! is_array( $generated ) || empty( $generated['file'] ) ) {
+					return new WP_Error(
+						'w2p_album_reuse_meta_failed',
+						__( 'Failed to regenerate metadata for an existing attachment.', 'wp-genius' )
+					);
+				}
+				wp_update_attachment_metadata( $existing_id, $generated );
+				$verified = wp_get_attachment_metadata( $existing_id );
+				if ( empty( $verified ) || ! is_array( $verified ) || empty( $verified['file'] ) ) {
+					return new WP_Error(
+						'w2p_album_reuse_meta_failed',
+						__( 'Generated metadata could not be stored for an existing attachment.', 'wp-genius' )
+					);
+				}
+			}
+
 			return array(
 				'attachment_id' => $existing_id,
 				'url'           => (string) wp_get_attachment_url( $existing_id ),
@@ -1435,6 +1608,51 @@ class W2P_Album_Importer {
 	}
 
 	/**
+	 * Count image attachments of an album whose generated metadata is missing.
+	 *
+	 * Reads the real metadata in batches (top-level `file` must be non-empty), so
+	 * nested keys or serialization lookalikes cannot hide a missing file entry.
+	 *
+	 * @param int $album_id Album ID.
+	 * @return int
+	 */
+	private static function count_missing_metadata( $album_id ) {
+		global $wpdb;
+
+		$missing = 0;
+		$offset  = 0;
+
+		do {
+			$ids = $wpdb->get_col(
+				$wpdb->prepare(
+					"SELECT ID FROM {$wpdb->posts}
+					 WHERE post_parent = %d
+					 AND post_type = 'attachment'
+					 AND post_mime_type LIKE %s
+					 ORDER BY ID ASC
+					 LIMIT 500 OFFSET %d",
+					(int) $album_id,
+					'image/%',
+					$offset
+				)
+			);
+			if ( false === $ids || null === $ids || ! empty( $wpdb->last_error ) ) {
+				return new WP_Error( 'w2p_album_meta_unverified', __( 'Could not verify attachment metadata; album left incomplete.', 'wp-genius' ) );
+			}
+			foreach ( (array) $ids as $att_id ) {
+				$meta = wp_get_attachment_metadata( (int) $att_id );
+				if ( empty( $meta ) || ! is_array( $meta ) || empty( $meta['file'] ) ) {
+					++$missing;
+				}
+			}
+			$page_count = count( (array) $ids );
+			$offset    += 500;
+		} while ( 500 === $page_count );
+
+		return $missing;
+	}
+
+	/**
 	 * 直接读正文（绕过对象缓存）。
 	 *
 	 * 为什么不用 `get_post_field()`：它走 `get_post()` 的对象缓存。
@@ -1472,8 +1690,10 @@ class W2P_Album_Importer {
 				 FROM {$wpdb->posts} p
 				 LEFT JOIN {$wpdb->postmeta} pm ON pm.post_id = p.ID AND pm.meta_key = '_wp_attached_file'
 				 WHERE p.post_parent = %d AND p.post_type = 'attachment'
+				 AND p.post_mime_type LIKE %s
 				 ORDER BY p.menu_order ASC, p.ID ASC",
-				(int) $album_id
+				(int) $album_id,
+				'image/%'
 			)
 		);
 
@@ -1523,8 +1743,277 @@ class W2P_Album_Importer {
 	 * @return array{appended:int,missing:int,rebuilt:bool} missing = 写完复核仍缺的张数。
 	 */
 	public static function sync_content( $album_id ) {
-		global $wpdb;
+		$album_id = (int) $album_id;
+		if ( ! $album_id || 'albums' !== get_post_type( $album_id ) ) {
+			return new WP_Error( 'w2p_album_invalid', __( 'Invalid album ID.', 'wp-genius' ) );
+		}
+		$locked = self::acquire_album_body_lock( $album_id );
+		if ( 1 !== $locked ) {
+			return new WP_Error( 'w2p_album_content_busy', __( 'Another import operation for this album is running. Retry in a moment.', 'wp-genius' ) );
+		}
+		try {
+			return self::sync_content_locked( $album_id );
+		} finally {
+			self::release_album_body_lock( $album_id );
+		}
+	}
 
+	/**
+	 * Per-album body/import lock (connection-scoped, auto-released on disconnect).
+	 *
+	 * @param int $album_id Album post ID.
+	 * @return int GET_LOCK result (1 = acquired).
+	 */
+	private static function acquire_album_body_lock( $album_id ) {
+		global $wpdb;
+		return (int) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 10)', 'w2p_album_content_' . (int) $album_id ) );
+	}
+
+	/**
+	 * Release the per-album lock.
+	 *
+	 * @param int $album_id Album post ID.
+	 * @return void
+	 */
+	private static function release_album_body_lock( $album_id ) {
+		global $wpdb;
+		$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', 'w2p_album_content_' . (int) $album_id ) );
+	}
+
+	/**
+	 * Extract image attachment IDs from `<img class="... wp-image-N ...">` tags only.
+	 *
+	 * @param string $content Post content.
+	 * @return int[] Unique IDs in first-seen order.
+	 */
+	private static function content_image_ids( $content ) {
+		$ids     = array();
+		$content = (string) preg_replace( '/<!--.*?-->/s', '', (string) $content );
+		// Raw-text elements render markup literally: ignore their contents.
+		$content = (string) preg_replace( '/<(script|style|textarea)\b[^>]*>.*?<\/\1>/is', '', $content );
+
+		foreach ( self::extract_img_tags( $content ) as $tag ) {
+			$classes = self::html_attr_value( $tag, 'class' );
+			if ( '' === $classes ) {
+				continue;
+			}
+			if ( preg_match_all( '/(?:^|\s)wp-image-(\d+)(?=\s|$)/i', $classes, $m ) ) {
+				foreach ( $m[1] as $id ) {
+					$ids[ (int) $id ] = true;
+				}
+			}
+		}
+		return array_keys( $ids );
+	}
+
+	/**
+	 * Linear, quote-aware scan for `<img ...>` tags (no backtracking regex).
+	 *
+	 * @param string $content HTML content.
+	 * @return string[] Raw tag strings.
+	 */
+	private static function extract_img_tags( $content ) {
+		$tags    = array();
+		$content = (string) $content;
+		$len     = strlen( $content );
+		$i       = 0;
+
+		while ( $i < $len ) {
+			$lt = strpos( $content, '<', $i );
+			if ( false === $lt ) {
+				break;
+			}
+
+			// Skip HTML comments wholesale.
+			if ( 0 === substr_compare( $content, '<!--', $lt, 4 ) ) {
+				$end = strpos( $content, '-->', $lt + 4 );
+				$i   = ( false === $end ) ? $len : $end + 3;
+				continue;
+			}
+
+			// Parse the tag name as a full token (so `<img-widget>` is not `<img>`).
+			$j = $lt + 1;
+			while ( $j < $len && ctype_space( $content[ $j ] ) ) {
+				++$j;
+			}
+			$name_start = $j;
+			while ( $j < $len && ( ctype_alnum( $content[ $j ] ) || '-' === $content[ $j ] || ':' === $content[ $j ] ) ) {
+				++$j;
+			}
+			$name = strtolower( substr( $content, $name_start, $j - $name_start ) );
+			if ( '' === $name ) {
+				$i = $lt + 1;
+				continue;
+			}
+
+			// Scan to the matching `>` with quote awareness.
+			$quote = '';
+			$k     = $j;
+			$end   = -1;
+			while ( $k < $len ) {
+				$ch = $content[ $k ];
+				if ( '' !== $quote ) {
+					if ( $ch === $quote ) {
+						$quote = '';
+					}
+				} elseif ( '"' === $ch || "'" === $ch ) {
+					$quote = $ch;
+				} elseif ( '>' === $ch ) {
+					$end = $k;
+					break;
+				}
+				++$k;
+			}
+			if ( $end < 0 ) {
+				break; // Unterminated tag: stop scanning.
+			}
+
+			if ( in_array( $name, array( 'script', 'style', 'textarea', 'title' ), true ) ) {
+				// Raw-text element: ignore everything up to its real closing tag.
+				// The closing tag name must end at a boundary (`</title-x>` is NOT `</title>`).
+				$search = $end + 1;
+				$close  = false;
+				while ( false !== ( $candidate = stripos( $content, '</' . $name, $search ) ) ) {
+					$after = $candidate + 2 + strlen( $name );
+					$next  = ( $after < $len ) ? $content[ $after ] : '';
+					if ( '' === $next || ! ( ctype_alnum( $next ) || '-' === $next || ':' === $next ) ) {
+						$close = $candidate;
+						break;
+					}
+					$search = $after;
+				}
+				if ( false === $close ) {
+					break;
+				}
+				$gt = strpos( $content, '>', $close );
+				$i  = ( false === $gt ) ? $len : $gt + 1;
+				continue;
+			}
+
+			if ( 'img' === $name ) {
+				$tags[] = substr( $content, $lt, $end - $lt + 1 );
+			}
+			$i = $end + 1;
+		}
+
+		return $tags;
+	}
+
+	/**
+	 * Parse an attribute value from an HTML tag, respecting quoted values so
+	 * `alt=" class=\"...\""` cannot masquerade as a real class attribute.
+	 *
+	 * @param string $tag  Full tag (e.g. `<img ...>`).
+	 * @param string $name Lowercase attribute name.
+	 * @return string Attribute value or ''.
+	 */
+	private static function html_attr_value( $tag, $name ) {
+		$s   = (string) preg_replace( '/^<\w+/', '', trim( (string) $tag ) );
+		$len = strlen( $s );
+		$i   = 0;
+
+		while ( $i < $len ) {
+			while ( $i < $len && ( ctype_space( $s[ $i ] ) || '/' === $s[ $i ] || '>' === $s[ $i ] ) ) {
+				++$i;
+			}
+			if ( $i >= $len ) {
+				break;
+			}
+			$start = $i;
+			while ( $i < $len && ! ctype_space( $s[ $i ] ) && '=' !== $s[ $i ] && '>' !== $s[ $i ] && '/' !== $s[ $i ] ) {
+				++$i;
+			}
+			$attr = strtolower( substr( $s, $start, $i - $start ) );
+			while ( $i < $len && ctype_space( $s[ $i ] ) ) {
+				++$i;
+			}
+			if ( $i >= $len || '=' !== $s[ $i ] ) {
+				continue;
+			}
+			++$i; // Skip '='.
+			while ( $i < $len && ctype_space( $s[ $i ] ) ) {
+				++$i;
+			}
+			if ( $i >= $len ) {
+				break;
+			}
+			$value = '';
+			if ( '"' === $s[ $i ] || "'" === $s[ $i ] ) {
+				$quote = $s[ $i ];
+				++$i;
+				$start = $i;
+				while ( $i < $len && $s[ $i ] !== $quote ) {
+					++$i;
+				}
+				$value = substr( $s, $start, $i - $start );
+				if ( $i < $len ) {
+					++$i;
+				}
+			} else {
+				$start = $i;
+				while ( $i < $len && ! ctype_space( $s[ $i ] ) && '>' !== $s[ $i ] ) {
+					++$i;
+				}
+				$value = substr( $s, $start, $i - $start );
+			}
+			if ( $attr === strtolower( $name ) ) {
+				return $value;
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * True when the content consists ONLY of canonical generated `<img>` tags
+	 * whose src still equals the attachment URL (no custom markup/attributes).
+	 *
+	 * @param string $content Post content.
+	 * @return bool
+	 */
+	private static function content_is_canonical( $content ) {
+		// Any HTML comment or other markup means the body is hand-touched: never rebuild it.
+		if ( false !== strpos( (string) $content, '<!--' ) ) {
+			return false;
+		}
+		$content = (string) $content;
+		$tags    = self::extract_img_tags( $content );
+
+		// Remove exactly the scanned tags; any other byte (attributes remain inside tags) means
+		// hand-touched content. If a tag cannot be located again, refuse to rebuild.
+		$remaining = $content;
+		foreach ( $tags as $tag ) {
+			$at = strpos( $remaining, $tag );
+			if ( false === $at ) {
+				return false;
+			}
+			$remaining = substr_replace( $remaining, '', $at, strlen( $tag ) );
+		}
+		if ( '' !== trim( $remaining ) ) {
+			return false;
+		}
+		if ( empty( $tags ) ) {
+			return true; // Empty content is safe to rebuild.
+		}
+		foreach ( $tags as $tag ) {
+			// Exact lowercase generated shape only: manual uppercase/extra formatting must not be overwritten.
+			if ( ! preg_match( '/^<img class="wp-image-(\d+) size-full" src="([^"]*)" \/>$/', trim( $tag ), $m ) ) {
+				return false;
+			}
+			$url = wp_get_attachment_url( (int) $m[1] );
+			if ( ! $url || esc_url( $url ) !== $m[2] ) {
+				return false; // Manual src edit: never rebuild over it.
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Locked implementation of sync_content() (caller must hold the album lock).
+	 *
+	 * @param int $album_id Album ID.
+	 * @return array{appended:int,missing:int,rebuilt:bool}
+	 */
+	private static function sync_content_locked( $album_id ) {
 		$album_id = (int) $album_id;
 		$ids      = array_keys( self::album_images( $album_id ) );
 
@@ -1536,84 +2025,86 @@ class W2P_Album_Importer {
 			);
 		}
 
-		$lock   = 'w2p_album_content_' . $album_id;
-		$locked = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 10)', $lock ) );
+		$content     = self::raw_content( $album_id );
+		$present     = self::content_image_ids( $content );
+		$missing_ids = array_values( array_diff( $ids, $present ) );
 
-		try {
-			$content = self::raw_content( $album_id );
-
-			preg_match_all( '/wp-image-(\d+)/', $content, $m );
-			$present = array_map( 'intval', (array) ( $m[1] ?? array() ) );
-
-			$missing_ids = array_values( array_diff( $ids, $present ) );
-
-			if ( empty( $missing_ids ) ) {
-				return array(
-					'appended' => 0,
-					'missing'  => 0,
-					'rebuilt'  => false,
-				);
-			}
-
-			// 纯机器生成的正文才允许重建；`$foreign` 非空说明正文里有别的篇的图，一律只追加。
-			$rebuilt = ( '' === trim( (string) preg_replace( '/<img[^>]*>/i', '', $content ) ) )
-				&& empty( array_diff( $present, $ids ) );
-
-			$wanted = $rebuilt ? array_flip( $ids ) : array_flip( $missing_ids );
-			$lines  = array();
-
-			foreach ( $ids as $id ) {
-				if ( ! isset( $wanted[ $id ] ) ) {
-					continue;
-				}
-
-				$url = wp_get_attachment_url( $id );
-
-				if ( ! $url ) {
-					continue;
-				}
-
-				$lines[] = sprintf( '<img class="wp-image-%d size-full" src="%s" />', $id, esc_url( $url ) );
-			}
-
-			if ( empty( $lines ) ) {
-				return array(
-					'appended' => 0,
-					'missing'  => count( $missing_ids ),
-					'rebuilt'  => false,
-				);
-			}
-
-			$new = $rebuilt ? implode( "\n", $lines ) : trim( $content . "\n" . implode( "\n", $lines ) );
-
-			wp_update_post(
-				array(
-					'ID'           => $album_id,
-					'post_content' => $new,
-				)
-			);
-
-			// 写后复核：`wp_insert_post()` 不检查 `$wpdb->update()` 的返回值，
-			// 写入失败是静默的。这里如实回读，缺就报缺 —— 收尾的校验会据此拦住移动。
-			$after = self::raw_content( $album_id );
-			$still = 0;
-
-			foreach ( $ids as $id ) {
-				if ( false === strpos( $after, 'wp-image-' . $id . ' ' ) ) {
-					++$still;
-				}
-			}
-
+		if ( empty( $missing_ids ) ) {
 			return array(
-				'appended' => count( $lines ),
-				'missing'  => $still,
-				'rebuilt'  => $rebuilt,
+				'appended' => 0,
+				'missing'  => 0,
+				'rebuilt'  => false,
 			);
-		} finally {
-			if ( $locked ) {
-				$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+		}
+
+		$foreign = array_diff( $present, $ids );
+		// 只有纯 canonical 正文（无自定义标记/属性、src 未手改）才允许重建；否则一律只追加。
+		$rebuilt = empty( $foreign ) && self::content_is_canonical( $content );
+		if ( $rebuilt ) {
+			foreach ( $ids as $id ) {
+				if ( ! wp_get_attachment_url( $id ) ) {
+					$rebuilt = false;
+					break;
+				}
 			}
 		}
+
+		$wanted = $rebuilt ? array_flip( $ids ) : array_flip( $missing_ids );
+		$lines  = array();
+
+		foreach ( $ids as $id ) {
+			if ( ! isset( $wanted[ $id ] ) ) {
+				continue;
+			}
+
+			$url = wp_get_attachment_url( $id );
+
+			if ( ! $url ) {
+				continue;
+			}
+
+			$lines[] = sprintf( '<img class="wp-image-%d size-full" src="%s" />', $id, esc_url( $url ) );
+		}
+
+		if ( empty( $lines ) ) {
+			return array(
+				'appended' => 0,
+				'missing'  => count( $missing_ids ),
+				'rebuilt'  => false,
+			);
+		}
+
+		if ( $rebuilt ) {
+			$new = implode( "\n", $lines );
+		} else {
+			// Preserve the original content bytes; only append the missing lines.
+			$sep = ( '' === $content || "\n" === substr( $content, -1 ) ) ? '' : "\n";
+			$new = $content . $sep . implode( "\n", $lines );
+		}
+
+		wp_update_post(
+			array(
+				'ID'           => $album_id,
+				'post_content' => wp_slash( $new ),
+			)
+		);
+
+		// 写后复核：`wp_insert_post()` 不检查 `$wpdb->update()` 的返回值，
+		// 写入失败是静默的。这里如实回读，缺就报缺 —— 收尾的校验会据此拦住移动。
+		$after_set = array_flip( self::content_image_ids( self::raw_content( $album_id ) ) );
+		$still     = 0;
+
+		foreach ( $ids as $id ) {
+			if ( ! isset( $after_set[ $id ] ) ) {
+				++$still;
+			}
+		}
+
+		return array(
+			'appended' => count( $lines ),
+			'missing'  => $still,
+			'rebuilt'  => $rebuilt,
+		);
 	}
 
 	/**
@@ -1635,11 +2126,12 @@ class W2P_Album_Importer {
 		$album_id = (int) $album_id;
 		$ids      = array_keys( self::album_images( $album_id ) );
 		$content  = self::raw_content( $album_id );
+		$present  = array_flip( self::content_image_ids( $content ) );
 
 		$missing_content = 0;
 
 		foreach ( $ids as $id ) {
-			if ( false === strpos( $content, 'wp-image-' . (int) $id . ' ' ) ) {
+			if ( ! isset( $present[ $id ] ) ) {
 				++$missing_content;
 			}
 		}
@@ -1652,8 +2144,11 @@ class W2P_Album_Importer {
 				$wpdb->prepare(
 					"SELECT pm.meta_value FROM {$wpdb->postmeta} pm
 					 INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
-					 WHERE p.post_parent = %d AND p.post_type = 'attachment' AND pm.meta_key = %s",
+					 WHERE p.post_parent = %d AND p.post_type = 'attachment'
+					 AND p.post_mime_type LIKE %s
+					 AND pm.meta_key = %s",
 					$album_id,
+					'image/%',
 					self::META_SRC_FILE
 				)
 			);
@@ -1715,32 +2210,35 @@ class W2P_Album_Importer {
 			return new WP_Error( 'w2p_album_invalid', __( 'Invalid album ID.', 'wp-genius' ) );
 		}
 
+		$locked = self::acquire_album_body_lock( $album_id );
+		if ( 1 !== $locked ) {
+			return new WP_Error( 'w2p_album_content_busy', __( 'Another import operation for this album is running. Retry in a moment.', 'wp-genius' ) );
+		}
+
+		try {
+			return self::finalize_album_locked( $album_id, $src_dir );
+		} finally {
+			self::release_album_body_lock( $album_id );
+		}
+	}
+
+	/**
+	 * Locked finalize implementation (caller holds the per-album lock).
+	 *
+	 * @param int         $album_id Album ID.
+	 * @param string|bool $src_dir  Source dir, '' for meta fallback, false = do not move.
+	 * @return array|WP_Error
+	 */
+	private static function finalize_album_locked( $album_id, $src_dir = '' ) {
+		$album_id = (int) $album_id;
+
 		// 收尾前先把正文对齐到附件：分批追加可能整批丢失（见 sync_content 的注释）。
 		// 放在取封面**之前**，这样缺的是前几张时重建后的顺序也正确，封面仍是第 1 张。
-		$sync = self::sync_content( $album_id );
+		$sync = self::sync_content_locked( $album_id );
 
-		$content  = self::raw_content( $album_id );
-		$cover_id = 0;
-
-		// 正文里已经写了 `wp-image-<id>` 类，正则直接取。
-		if ( preg_match( '/wp-image-(\d+)/', $content, $m ) ) {
-			$cover_id = (int) $m[1];
-		}
-
-		if ( ! $cover_id ) {
-			$first    = get_posts(
-				array(
-					'post_type'   => 'attachment',
-					'post_parent' => $album_id,
-					'post_status' => 'inherit',
-					'numberposts' => 1,
-					'fields'      => 'ids',
-					'orderby'     => 'menu_order',
-					'order'       => 'ASC',
-				)
-			);
-			$cover_id = ! empty( $first ) ? (int) $first[0] : 0;
-		}
+		// 封面只从本册「图片」附件里取第一张（非图片附件不参与封面/拼图）。
+		$image_ids = array_keys( self::album_images( $album_id ) );
+		$cover_id  = ! empty( $image_ids ) ? (int) $image_ids[0] : 0;
 
 		if ( ! $cover_id ) {
 			update_post_meta( $album_id, self::META_STATE, 'failed' );
@@ -1766,9 +2264,18 @@ class W2P_Album_Importer {
 		 * 校验用**解析后的** `$move_src`，不能直接传 `$src_dir`：空串的语义是「去 meta 里取」，
 		 * `is_dir('')` 为假会跳过文件比对、恒判通过 —— 那就等于没校验。
 		 */
-		$check = self::check_complete( $album_id, false === $src_dir ? '' : $move_src );
+		$check        = self::check_complete( $album_id, false === $src_dir ? '' : $move_src );
+		$missing_meta = self::count_missing_metadata( $album_id );
+		if ( is_wp_error( $missing_meta ) ) {
+			update_post_meta( $album_id, self::META_STATE, 'incomplete' );
+			return $missing_meta;
+		}
+		$meta_error = $missing_meta > 0
+			/* translators: %d: number of attachments missing metadata. */
+			? sprintf( __( '%d image attachment(s) are missing generated metadata.', 'wp-genius' ), $missing_meta )
+			: '';
 
-		if ( false === $src_dir || ! $check['complete'] ) {
+		if ( $missing_meta > 0 || false === $src_dir || ! $check['complete'] ) {
 			update_post_meta( $album_id, self::META_STATE, 'incomplete' );
 
 			if ( class_exists( 'W2P_Logger' ) ) {
@@ -1783,7 +2290,7 @@ class W2P_Album_Importer {
 				);
 			}
 
-			return array(
+			$incomplete_payload = array(
 				'album_id'        => $album_id,
 				'attachments'     => $check['imported'],
 				'cover_id'        => $cover_id,
@@ -1796,9 +2303,14 @@ class W2P_Album_Importer {
 				'move'            => array(
 					'moved'   => false,
 					'path'    => '',
-					'message' => __( 'Source folder kept: the import is incomplete.', 'wp-genius' ),
+					'message' => '' !== $meta_error ? $meta_error : __( 'Source folder kept: the import is incomplete.', 'wp-genius' ),
 				),
 			);
+			if ( '' !== $meta_error ) {
+				$incomplete_payload['error'] = $meta_error;
+			}
+
+			return $incomplete_payload;
 		}
 
 		set_post_thumbnail( $album_id, $cover_id );

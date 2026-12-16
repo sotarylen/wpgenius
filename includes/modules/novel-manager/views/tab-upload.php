@@ -73,7 +73,7 @@ $novel_tags = get_terms(
 	<div id="w2p-novel-step-upload" class="w2p-section">
 		<div class="w2p-section-body">
 			<div id="w2p-novel-upload-panel" class="w2p-single-column-form">
-				<input type="hidden" id="w2p_current_task_id" value="">
+				<input type="hidden" id="w2p_current_task_id" value="<?php echo esc_attr( ! empty( $active_task['task_id'] ) ? $active_task['task_id'] : '' ); ?>">
 
 				<!-- 导入目标模式选择卡片导航 (复用 Media Engine 经典工作流步骤设计系统) -->
 				<div class="w2p-workflow-steps-nav w2p-target-steps-nav">

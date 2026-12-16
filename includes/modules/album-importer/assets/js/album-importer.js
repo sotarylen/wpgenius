@@ -420,6 +420,8 @@
 			$tr.find('.w2p-album-dirname').text(row.dirname).attr('title', row.dirname);
 			$tr.find('.w2p-album-input-title').val(row.title);
 			$tr.find('.w2p-album-input-number').val(row.number);
+			// 系列：非必填，没识别到就是空串（服务端对空值跳过写入）。
+			$tr.find('.w2p-album-input-serial').val(row.serial || '');
 			// 界面显示/输入用 yyyy.mm.dd；提交后由服务端归一化回无点 Ymd 底库格式。
 			var $dateInput = $tr.find('.w2p-album-input-date').val(row.date_display || row.date || '');
 
@@ -631,6 +633,7 @@
 			abs_path: row.abs_path,
 			title: $tr.find('.w2p-album-input-title').val(),
 			number: $tr.find('.w2p-album-input-number').val(),
+			serial: $tr.find('.w2p-album-input-serial').val() || '',
 			// 界面是 yyyy.mm.dd，服务端统一归一化回无点 Ymd 底库格式（带点写库会毁字段）。
 			date: $tr.find('.w2p-album-input-date').val(),
 			studio: $tr.find('.w2p-album-input-studio').val() || '',
@@ -926,14 +929,14 @@
 						 * 勾选框也不禁用：再点一次导入会走 create_album 的续跑分支
 						 * （state 是 incomplete 不是 done），把缺的补齐。
 						 */
-						if (finalized.incomplete) {
+						if (finalized.incomplete || finalized.error) {
 							doneSets++;
 							finishedImages += (data.total || 0);
 
 							$tr.removeClass('w2p-album-row-importing');
 							$tr.data('album-id', data.album_id);
 
-							var warn = t(
+							var warn = finalized.error ? finalized.error : t(
 								'importIncomplete',
 								'Incomplete: %1$s images missing from the body, %2$s source files not imported. The source folder was kept — scan again to resume.',
 								finalized.missing_content || 0,

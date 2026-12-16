@@ -48,11 +48,12 @@ class W2P_Album_Auditor {
 			$wpdb->prepare(
 				"SELECT p.ID, p.post_title,
 					(LENGTH(p.post_content) - LENGTH(REPLACE(p.post_content, '<img', ''))) / 4 AS imgs,
-					(SELECT COUNT(*) FROM {$wpdb->posts} a WHERE a.post_parent = p.ID AND a.post_type = 'attachment') AS atts,
+					(SELECT COUNT(*) FROM {$wpdb->posts} a WHERE a.post_parent = p.ID AND a.post_type = 'attachment' AND a.post_mime_type LIKE %s) AS atts,
 					(SELECT CAST(pm.meta_value AS UNSIGNED) FROM {$wpdb->postmeta} pm WHERE pm.post_id = p.ID AND pm.meta_key = 'album-count' LIMIT 1) AS expected
 				 FROM {$wpdb->posts} p
 				 INNER JOIN {$wpdb->postmeta} m ON m.post_id = p.ID AND m.meta_key = %s
 				 WHERE p.post_type = 'albums'",
+				'image/%',
 				W2P_Album_Importer::META_SRC_KEY
 			)
 		);
@@ -80,20 +81,29 @@ class W2P_Album_Auditor {
 			$expected = (int) $row->expected;
 
 			if ( 0 === $atts ) {
-				// 一张附件都没有：缺的张数就是建篇时记下的源图数（没有记录时为 0）。
-				$result['files'][] = self::describe( $row, max( 0, $expected ), __( 'No attachment at all.', 'wp-genius' ) );
+				// 一张图片附件都没有：仍要核源目录，避免只信 album-count 漏掉真正存在的源图。
+				$check0       = W2P_Album_Importer::check_complete( $id, self::source_dir( $id ) );
+				$missing_src0 = isset( $check0['missing_files'] ) && is_array( $check0['missing_files'] ) ? count( $check0['missing_files'] ) : 0;
+
+				$result['files'][] = self::describe( $row, max( 0, $expected, $missing_src0 ), __( 'No attachment at all.', 'wp-genius' ) );
 				continue;
 			}
 
-			if ( $imgs === $atts && $atts >= $expected ) {
-				++$result['ok'];
-				continue;
-			}
-
+			// Always verify ids/content/source set: equal counts can still hide a wrong/duplicate ID.
 			$check = W2P_Album_Importer::check_complete( $id, self::source_dir( $id ) );
+
+			$missing_files = isset( $check['missing_files'] ) && is_array( $check['missing_files'] ) ? count( $check['missing_files'] ) : 0;
 
 			if ( $check['missing_content'] > 0 ) {
 				$result['content'][] = self::describe( $row, $check['missing_content'], '' );
+				if ( $missing_files > 0 ) {
+					$result['files'][] = self::describe( $row, $missing_files, __( 'Source files missing from the library.', 'wp-genius' ) );
+				}
+				continue;
+			}
+
+			if ( $missing_files > 0 ) {
+				$result['files'][] = self::describe( $row, $missing_files, __( 'Source files missing from the library.', 'wp-genius' ) );
 				continue;
 			}
 
@@ -112,7 +122,11 @@ class W2P_Album_Auditor {
 
 		if ( $repair ) {
 			foreach ( $result['content'] as $item ) {
-				W2P_Album_Importer::sync_content( $item['id'] );
+				$synced = W2P_Album_Importer::sync_content( $item['id'] );
+				if ( is_wp_error( $synced ) ) {
+					$result['still'][] = $item['id'];
+					continue;
+				}
 
 				$after = W2P_Album_Importer::check_complete( $item['id'], '' );
 
