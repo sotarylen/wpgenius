@@ -87,7 +87,7 @@ $GLOBALS['wpdb'] = new StubMetaDb();
 
 require_once __DIR__ . '/../includes/functions-media.php';
 
-class W2P_Abstract_Module {}
+require_once __DIR__ . '/../includes/class-abstract-module.php';
 require_once __DIR__ . '/../includes/modules/performance/module.php';
 require_once __DIR__ . '/../includes/modules/media-engine/includes/services/class-audit-service.php';
 require_once __DIR__ . '/../includes/modules/media-engine/includes/services/class-url-fixer-service.php';

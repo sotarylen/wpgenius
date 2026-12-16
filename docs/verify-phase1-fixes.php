@@ -131,7 +131,7 @@ class JsonExit extends Exception {
 function wp_send_json_success( $data = null ) { throw new JsonExit( array( 'success' => true, 'data' => $data ), 200 ); }
 function wp_send_json_error( $data = null, $status = null ) { throw new JsonExit( array( 'success' => false, 'data' => $data ), $status ); }
 
-class W2P_Abstract_Module {}
+require_once __DIR__ . '/../includes/class-abstract-module.php';
 
 /** CLI $wpdb stub supporting the queries used by the checks. */
 class StubWpdb {
